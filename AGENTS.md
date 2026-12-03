@@ -1,6 +1,6 @@
-# AGENTS.md — AI Agent Guide for PocketPull
+# AGENTS.md — AI Agent Guide for iPhone Pull
 
-This file gives AI coding agents everything needed to understand, modify, test, and build **PocketPull** safely and accurately.
+This file gives AI coding agents everything needed to understand, modify, test, and build **iPhone Pull** (Python package `pocketpull`) safely and accurately.
 
 ## Project Overview
 
@@ -84,9 +84,9 @@ pocketpull-cli --demo pull voice -o ./out --dry-run
 ```bash
 python scripts/build_release.py
 ```
-- **Output on Windows:** `dist/PocketPull.exe` (one-file windowed executable)
-- **Output on macOS:** `dist/PocketPull.app`
-- **Output on Linux:** `dist/PocketPull`
+- **Output on Windows:** `dist/iPhonePull.exe` (one-file windowed executable)
+- **Output on macOS:** `dist/iPhone Pull.app`
+- **Output on Linux:** `dist/iPhonePull`
 - Pass `--onedir` if you want a faster-starting folder bundle (`dist/PocketPull/`) instead of single-file `--onefile`.
 - After building, verify the executable launches without missing hidden imports (e.g., `dist/PocketPull.exe --demo` or checking exit/startup cleanly).
 

@@ -49,18 +49,18 @@ def main(argv: list[str] | None = None) -> int:
         cmd.append("--clean")
     cmd.append(str(SPEC_PATH))
 
-    print(f"Building PocketPull ({'onedir' if args.onedir else 'onefile'})...")
+    print(f"Building iPhone Pull ({'onedir' if args.onedir else 'onefile'})...")
     print("Command:", " ".join(cmd))
     result = subprocess.run(cmd, cwd=str(ROOT), env=env)
     if result.returncode != 0:
         return result.returncode
 
     if sys.platform == "win32":
-        artifact = ROOT / "dist" / ("PocketPull/PocketPull.exe" if args.onedir else "PocketPull.exe")
+        artifact = ROOT / "dist" / ("iPhonePull/iPhonePull.exe" if args.onedir else "iPhonePull.exe")
     elif sys.platform == "darwin":
-        artifact = ROOT / "dist" / "PocketPull.app"
+        artifact = ROOT / "dist" / "iPhone Pull.app"
     else:
-        artifact = ROOT / "dist" / ("PocketPull/PocketPull" if args.onedir else "PocketPull")
+        artifact = ROOT / "dist" / ("iPhonePull/iPhonePull" if args.onedir else "iPhonePull")
 
     print(f"\nBuild succeeded! Output: {artifact}")
     if artifact.exists() and artifact.is_file():

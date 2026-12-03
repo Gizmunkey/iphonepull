@@ -75,7 +75,7 @@ def generate_demo_image_bytes(
         fill=(15, 23, 42),
     )
     draw.rectangle([24, height - 64, width - 24, height - 20], fill=(15, 23, 42))
-    draw.text((38, height - 50), f"PocketPull Demo · {title}", fill=(241, 245, 249))
+    draw.text((38, height - 50), f"iPhone Pull Demo · {title}", fill=(241, 245, 249))
 
     buf = io.BytesIO()
     save_fmt = fmt.upper()

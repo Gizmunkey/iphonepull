@@ -5,12 +5,14 @@ from __future__ import annotations
 import os
 import shutil
 import socket
+import subprocess
 import sys
 from dataclasses import dataclass
 from typing import Optional
 
 APPLE_DEVICES_MSSTORE_ID = "9NP83LWLPZ9K"
 APPLE_DEVICES_STORE_URI = f"ms-windows-store://pdp/?productid={APPLE_DEVICES_MSSTORE_ID}"
+APPLE_DEVICES_AUMID = "AppleInc.AppleDevices_nzyj5cx40ttqa!App"
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,14 +61,34 @@ def get_usbmux_status() -> UsbmuxStatus:
     plat = sys.platform
 
     if running:
+        extra = (
+            " If your iPhone still only shows as Windows Native PTP/WPD, click Agree inside Apple Devices, "
+            "unlock your iPhone, tap 'Trust This Computer', and unplug/replug the USB cable once."
+            if plat == "win32"
+            else ""
+        )
         return UsbmuxStatus(
             available=True,
             platform=plat,
             summary="Apple USB Support (usbmuxd) is active",
-            detail="Full 5-section iPhone access is available (Photos & Videos, Voice Memos, App Documents, Downloads, and All USB Files).",
+            detail=(
+                "Full 5-section iPhone access is available (Photos & Videos, Voice Memos, "
+                "App Documents, Downloads, and All USB Files)." + extra
+            ),
         )
 
     if plat == "win32":
+        if is_apple_devices_installed():
+            return UsbmuxStatus(
+                available=False,
+                platform=plat,
+                summary="Apple Devices is installed — launch it once to start USB service",
+                detail=(
+                    "Apple Devices is installed on this PC, but its background USB service (usbmuxd) "
+                    "isn't running yet. Click 'Launch Apple Devices' below, accept any welcome prompt, "
+                    "then click 'Check Status & Refresh Devices'."
+                ),
+            )
         return UsbmuxStatus(
             available=False,
             platform=plat,
@@ -144,6 +166,43 @@ def linux_install_command() -> tuple[str, str]:
         "Linux",
         "sudo apt install -y usbmuxd && sudo systemctl enable --now usbmuxd",
     )
+
+
+def is_apple_devices_installed() -> bool:
+    """Return True if Microsoft Store Apple Devices (`AppleInc.AppleDevices`) is installed on Windows."""
+    if sys.platform != "win32":
+        return False
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        res = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                "(Get-AppxPackage -Name 'AppleInc.AppleDevices' -ErrorAction SilentlyContinue) -ne $null",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            creationflags=creationflags,
+        )
+        return res.stdout.strip().lower() == "true"
+    except Exception:
+        return False
+
+
+def launch_apple_devices_app() -> Optional[str]:
+    """Launch Microsoft Store Apple Devices so it starts `AppleMobileDeviceProcess` (port 27015).
+
+    Returns None on success or an error string on failure.
+    """
+    if sys.platform != "win32":
+        return "Apple Devices is only available on Windows."
+    try:
+        subprocess.Popen(["explorer.exe", f"shell:AppsFolder\\{APPLE_DEVICES_AUMID}"])
+        return None
+    except OSError as exc:
+        return str(exc)
 
 
 def open_microsoft_store_apple_devices() -> Optional[str]:

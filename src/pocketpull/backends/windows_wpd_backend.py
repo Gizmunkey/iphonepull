@@ -260,7 +260,7 @@ class WindowsWpdBackend(DeviceBackend):
         client_info = comtypes.client.CreateObject(
             types.PortableDeviceValues, interface=api.IPortableDeviceValues
         )
-        client_info.SetStringValue(self._make_api_key(_GUID_CLIENT_INFO, _PID_CLIENT_NAME), "PocketPull")
+        client_info.SetStringValue(self._make_api_key(_GUID_CLIENT_INFO, _PID_CLIENT_NAME), "iPhone Pull")
         client_info.SetUnsignedIntegerValue(self._make_api_key(_GUID_CLIENT_INFO, _PID_CLIENT_MAJOR_VERSION), 0)
         client_info.SetUnsignedIntegerValue(self._make_api_key(_GUID_CLIENT_INFO, _PID_CLIENT_MINOR_VERSION), 1)
         client_info.SetUnsignedIntegerValue(self._make_api_key(_GUID_CLIENT_INFO, _PID_CLIENT_REVISION), 0)

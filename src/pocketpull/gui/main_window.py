@@ -71,7 +71,9 @@ from pocketpull.core.models import (
 from pocketpull.core.usbmux_setup import (
     get_usbmux_status,
     has_winget,
+    is_apple_devices_installed,
     is_usbmux_running,
+    launch_apple_devices_app,
     linux_install_command,
     open_microsoft_store_apple_devices,
     windows_apple_devices_winget_cmd,
@@ -151,7 +153,7 @@ class DeleteOnlyConfirmDialog(QDialog):
             f"(<b>{format_bytes(total_bytes)}</b>) directly from your iPhone "
             "<b>WITHOUT saving a copy to your computer</b>.<br><br>"
             f"<b>Breakdown:</b> {breakdown}<br><br>"
-            "This cannot be undone from PocketPull."
+            "This cannot be undone from iPhone Pull."
         )
         body.setWordWrap(True)
         body.setTextFormat(Qt.TextFormat.RichText)
@@ -232,8 +234,14 @@ class AppleUsbSetupDialog(QDialog):
             btn_row = QHBoxLayout()
             btn_row.setSpacing(8)
 
-            self._winget_btn = QPushButton("⬇ Install Apple Devices Now (Winget)")
-            self._winget_btn.setObjectName("PrimaryButton")
+            self._launch_apple_btn = QPushButton("▶ Launch Apple Devices")
+            self._launch_apple_btn.setObjectName("PrimaryButton")
+            self._launch_apple_btn.setVisible(is_apple_devices_installed())
+            self._launch_apple_btn.clicked.connect(self._launch_apple_devices)
+            btn_row.addWidget(self._launch_apple_btn)
+
+            self._winget_btn = QPushButton("⬇ Install Apple Devices (Winget)")
+            self._winget_btn.setObjectName("" if is_apple_devices_installed() else "PrimaryButton")
             self._winget_btn.setEnabled(has_winget())
             if not has_winget():
                 self._winget_btn.setToolTip("winget was not found on this system — use Microsoft Store instead")
@@ -358,13 +366,28 @@ class AppleUsbSetupDialog(QDialog):
         self._install_worker.finished_code.connect(self._on_winget_done)
         self._install_worker.start()
 
+    def _launch_apple_devices(self) -> None:
+        err = launch_apple_devices_app()
+        if err:
+            QMessageBox.warning(self, "Could Not Launch Apple Devices", err)
+        elif hasattr(self, "_install_log"):
+            self._install_log.setVisible(True)
+            self._install_log.appendPlainText(
+                "Launched Apple Devices! Accept any welcome/trust prompt, wait a few seconds "
+                "for Apple's USB service to start, then unplug/replug your iPhone once and click "
+                "'Check Status & Refresh Devices'."
+            )
+
     def _on_winget_done(self, code: int) -> None:
         self._winget_btn.setEnabled(has_winget())
-        self._winget_btn.setText("⬇ Install Apple Devices Now (Winget)")
+        self._winget_btn.setText("⬇ Install Apple Devices (Winget)")
+        if hasattr(self, "_launch_apple_btn"):
+            self._launch_apple_btn.setVisible(is_apple_devices_installed())
         if code == 0:
             self._install_log.appendPlainText(
-                "\nInstallation completed! Checking Apple USB service status..."
+                "\nInstallation completed! Launching Apple Devices to start Apple's USB service..."
             )
+            self._launch_apple_devices()
             self._recheck_and_refresh()
         else:
             self._install_log.appendPlainText(
@@ -423,7 +446,7 @@ class HelpDialog(QDialog):
             "• <b>Linux:</b> Install and start <code>usbmuxd</code> (e.g. "
             "<code>sudo apt install usbmuxd</code>).<br><br>"
             "<b>3. Verified Pull & Delete Safety</b><br>"
-            "When <b>Delete from iPhone after verified transfer</b> is enabled, PocketPull:<br>"
+            "When <b>Delete from iPhone after verified transfer</b> is enabled, iPhone Pull:<br>"
             "1) Downloads each file to a temporary <code>.part</code> file,<br>"
             "2) Verifies the exact byte size on disk matches the iPhone,<br>"
             "3) Atomically renames it into place, and<br>"
@@ -974,7 +997,7 @@ class MainWindow(QMainWindow):
         dest_label.setObjectName("MutedText")
         dest_row.addWidget(dest_label)
 
-        default_dest = str(Path.home() / "PocketPull_Exports")
+        default_dest = str(Path.home() / "iPhonePull_Exports")
         self._dest_input = QLineEdit(default_dest)
         dest_row.addWidget(self._dest_input, stretch=2)
 

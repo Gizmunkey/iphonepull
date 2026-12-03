@@ -1,6 +1,6 @@
-# PocketPull
+# iPhone Pull
 
-**PocketPull** is a free, open-source, cross-platform desktop app (and CLI) for pulling any number of files off your iPhone over USB — and optionally deleting them from the iPhone after verifying every file landed safely on disk.
+**iPhone Pull** is a free, open-source, cross-platform desktop app (and CLI) for pulling any number of files off your iPhone over USB — with in-app photo/video previews, Screenshot & Downloaded media filters, verified pull-and-delete, and optional delete-only cleanup.
 
 No subscriptions, no paywalls, no file-count limits.
 
@@ -44,9 +44,9 @@ pip install -e ".[build]"
 python scripts/build_release.py
 ```
 
-- **Windows:** creates `dist/PocketPull.exe`
-- **macOS:** creates `dist/PocketPull.app`
-- **Linux:** creates `dist/PocketPull`
+- **Windows:** creates `dist/iPhonePull.exe`
+- **macOS:** creates `dist/iPhone Pull.app`
+- **Linux:** creates `dist/iPhonePull`
 
 > **For AI Agents:** See [AGENTS.md](AGENTS.md) for architecture details, safety invariants, test commands, and PyInstaller build instructions.
 

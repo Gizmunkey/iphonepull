@@ -98,7 +98,7 @@ if ONEFILE and sys.platform != "darwin":
         a.binaries,
         a.datas,
         [],
-        name="PocketPull",
+        name="iPhonePull",
         debug=False,
         bootloader_ignore_signals=False,
         strip=False,
@@ -112,7 +112,7 @@ else:
         a.scripts,
         [],
         exclude_binaries=True,
-        name="PocketPull",
+        name="iPhonePull",
         debug=False,
         bootloader_ignore_signals=False,
         strip=False,
@@ -126,11 +126,11 @@ else:
         a.datas,
         strip=False,
         upx=False,
-        name="PocketPull",
+        name="iPhonePull",
     )
     if sys.platform == "darwin":
         app = BUNDLE(
             coll,
-            name="PocketPull.app",
-            bundle_identifier="org.pocketpull.app",
+            name="iPhone Pull.app",
+            bundle_identifier="org.iphonepull.app",
         )

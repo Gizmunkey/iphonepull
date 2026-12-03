@@ -41,6 +41,8 @@ build = [
 ]
 
 [project.scripts]
+iphone-pull = "pocketpull.app:main"
+iphone-pull-cli = "pocketpull.cli:main"
 pocketpull = "pocketpull.app:main"
 pocketpull-cli = "pocketpull.cli:main"
 
