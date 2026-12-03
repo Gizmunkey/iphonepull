@@ -14,6 +14,7 @@ from pocketpull.core.models import (
     CollisionPolicy,
     DeviceInfo,
     FileSection,
+    MediaOrigin,
     OrganizationMode,
     RemoteFile,
     TransferOptions,
@@ -238,3 +239,50 @@ def test_dry_run_makes_no_changes(tmp_path: Path) -> None:
 def test_sanitize_segment_prevents_traversal() -> None:
     assert sanitize_segment("..") == "_"
     assert sanitize_segment("bad:name*file?.jpg") == "bad_name_file_.jpg"
+
+
+def test_media_origin_classification() -> None:
+    def _rf(name: str) -> RemoteFile:
+        return RemoteFile(
+            remote_path=f"/DCIM/100APPLE/{name}",
+            name=name,
+            size=1024,
+            modified_at=None,
+            section=FileSection.PHOTOS_VIDEOS,
+            relative_path=f"DCIM/100APPLE/{name}",
+        )
+
+    assert _rf("IMG_2272.JPG").media_origin == MediaOrigin.CAMERA
+    assert _rf("IMG_0142.HEIC").media_origin == MediaOrigin.CAMERA
+    assert _rf("IMG_2104.MOV").media_origin == MediaOrigin.CAMERA
+    assert _rf("IMG_E1234.JPG").media_origin == MediaOrigin.CAMERA
+    assert _rf("IMG_2264.PNG").media_origin == MediaOrigin.SCREENSHOT
+    assert _rf("RPReplay_Final1730001234.MP4").media_origin == MediaOrigin.SCREEN_RECORDING
+    assert _rf("CQQV0258.JPG").media_origin == MediaOrigin.DOWNLOADED
+    assert _rf("QXRO0067.MOV").media_origin == MediaOrigin.DOWNLOADED
+    assert _rf("funny_meme.gif").media_origin == MediaOrigin.DOWNLOADED
+    assert _rf("IMG_2055.MP4").media_origin == MediaOrigin.DOWNLOADED
+    assert _rf("IMG_1980.AAE").media_origin == MediaOrigin.EDIT_SIDECAR
+
+
+def test_delete_only_deletes_without_creating_local_copy(tmp_path: Path) -> None:
+    backend = DemoDeviceBackend(root_dir=tmp_path / "sandbox")
+    backend.connect(DEMO_UDID)
+    photos = backend.list_section_files(FileSection.PHOTOS_VIDEOS)
+    screenshots = [f for f in photos if f.media_origin == MediaOrigin.SCREENSHOT]
+    assert len(screenshots) >= 1
+    target = screenshots[0]
+
+    unused_out = tmp_path / "should_not_exist"
+    engine = TransferEngine(backend)
+    summary = engine.run(
+        [target],
+        TransferOptions(destination_dir=unused_out, delete_only=True),
+    )
+
+    assert summary.deleted_count == 1
+    assert summary.failed_count == 0
+    assert summary.results[0].status == TransferStatus.DELETED_ONLY
+    assert not unused_out.exists()
+    remaining = backend.list_section_files(FileSection.PHOTOS_VIDEOS)
+    assert all(f.remote_path != target.remote_path for f in remaining)

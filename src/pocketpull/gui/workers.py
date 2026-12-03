@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 import threading
 from typing import Optional
 
@@ -173,3 +174,52 @@ class ThumbnailWorker(QThread):
         except Exception:
             data = None
         self.thumbnail_ready.emit(self._file_key, data)
+
+
+class PreviewMediaWorker(QThread):
+    """Downloads a video or audio file into a temp preview path for in-app playback."""
+
+    progress = Signal(int, int)  # written, total
+    ready = Signal(object, str)  # file_key tuple, local_path string
+    failed = Signal(object, str)  # file_key tuple, error message
+
+    def __init__(
+        self,
+        backend: DeviceBackend,
+        file_key: tuple[str, str],
+        remote_file: RemoteFile,
+        dest_path: Path,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self._backend = backend
+        self._file_key = file_key
+        self._remote_file = remote_file
+        self._dest_path = dest_path
+        self._cancel_event = threading.Event()
+
+    def request_cancel(self) -> None:
+        self._cancel_event.set()
+
+    def run(self) -> None:
+        part = self._dest_path.with_name(self._dest_path.name + ".part")
+        try:
+            self._dest_path.parent.mkdir(parents=True, exist_ok=True)
+            self._backend.pull_file(
+                self._remote_file,
+                part,
+                progress_cb=lambda w, t: self.progress.emit(w, t),
+                cancel_check=self._cancel_event.is_set,
+            )
+            if self._cancel_event.is_set():
+                if part.exists():
+                    part.unlink(missing_ok=True)
+                return
+            import os
+
+            os.replace(part, self._dest_path)
+            self.ready.emit(self._file_key, str(self._dest_path))
+        except Exception as exc:
+            if part.exists():
+                part.unlink(missing_ok=True)
+            self.failed.emit(self._file_key, str(exc))

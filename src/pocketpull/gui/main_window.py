@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 import re
+import shutil
+import tempfile
 from typing import Optional
 
 from PySide6.QtCore import Qt, QUrl
@@ -25,6 +28,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QSlider,
     QSplitter,
     QStackedWidget,
     QTableWidget,
@@ -32,6 +36,17 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+
+try:
+    from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+    from PySide6.QtMultimediaWidgets import QVideoWidget
+
+    _HAS_MULTIMEDIA = True
+except Exception:
+    QAudioOutput = None  # type: ignore[assignment]
+    QMediaPlayer = None  # type: ignore[assignment]
+    QVideoWidget = None  # type: ignore[assignment]
+    _HAS_MULTIMEDIA = False
 
 from pocketpull import __app_name__, __version__
 from pocketpull.backends.base import DeviceBackend
@@ -44,6 +59,7 @@ from pocketpull.core.models import (
     DateFilterSpec,
     DeviceInfo,
     FileSection,
+    MediaOrigin,
     OrganizationMode,
     RemoteFile,
     TransferItemResult,
@@ -54,6 +70,7 @@ from pocketpull.core.models import (
 from pocketpull.gui.workers import (
     ConnectWorker,
     DeviceScanWorker,
+    PreviewMediaWorker,
     SectionScanWorker,
     ThumbnailWorker,
     TransferWorker,
@@ -87,6 +104,72 @@ class SortableTableItem(QTableWidgetItem):
             except TypeError:
                 pass
         return super().__lt__(other)
+
+
+def _format_ms(ms: int) -> str:
+    total_sec = max(0, int(ms // 1000))
+    mins, secs = divmod(total_sec, 60)
+    hours, mins = divmod(mins, 60)
+    if hours:
+        return f"{hours}:{mins:02d}:{secs:02d}"
+    return f"{mins:02d}:{secs:02d}"
+
+
+class DeleteOnlyConfirmDialog(QDialog):
+    """Safety prompt before permanently deleting files without copying them to disk."""
+
+    def __init__(self, files: list[RemoteFile], parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Confirm Permanent Delete (No Copy)")
+        self.resize(470, 260)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 20, 20, 20)
+        layout.setSpacing(12)
+
+        title = QLabel("⚠ Permanently Delete Files from iPhone?")
+        title.setObjectName("SectionTitle")
+        title.setStyleSheet("color: #fca5a5;")
+        layout.addWidget(title)
+
+        total_bytes = sum(f.size for f in files)
+        origin_counts = Counter(f.media_origin.label for f in files)
+        breakdown = ", ".join(f"{cnt} {label}" for label, cnt in origin_counts.most_common(4))
+
+        body = QLabel(
+            f"You are about to permanently delete <b>{len(files)} file(s)</b> "
+            f"(<b>{format_bytes(total_bytes)}</b>) directly from your iPhone "
+            "<b>WITHOUT saving a copy to your computer</b>.<br><br>"
+            f"<b>Breakdown:</b> {breakdown}<br><br>"
+            "This cannot be undone from PocketPull."
+        )
+        body.setWordWrap(True)
+        body.setTextFormat(Qt.TextFormat.RichText)
+        layout.addWidget(body)
+
+        self._dont_remind_cb = QCheckBox("Don't remind me again for this session")
+        layout.addWidget(self._dont_remind_cb)
+
+        layout.addStretch()
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.setDefault(True)
+        cancel_btn.clicked.connect(self.reject)
+        btn_row.addWidget(cancel_btn)
+
+        delete_btn = QPushButton(f"Delete {len(files)} File(s) Permanently")
+        delete_btn.setObjectName("DangerButton")
+        delete_btn.clicked.connect(self.accept)
+        btn_row.addWidget(delete_btn)
+
+        layout.addLayout(btn_row)
+
+    @property
+    def dont_remind_for_session(self) -> bool:
+        return self._dont_remind_cb.isChecked()
 
 
 class HelpDialog(QDialog):
@@ -166,6 +249,9 @@ class MainWindow(QMainWindow):
         self._selected_files: dict[tuple[str, str], RemoteFile] = {}
         self._previewed_file: Optional[RemoteFile] = None
         self._thumb_cache: dict[tuple[str, str], Optional[bytes]] = {}
+        self._preview_media_dir = Path(tempfile.mkdtemp(prefix="pocketpull_preview_"))
+        self._preview_media_cache: dict[tuple[str, str], Path] = {}
+        self._suppress_delete_only_prompt = False
         self._updating_table = False
 
         self._scan_worker: Optional[DeviceScanWorker] = None
@@ -173,6 +259,10 @@ class MainWindow(QMainWindow):
         self._section_worker: Optional[SectionScanWorker] = None
         self._transfer_worker: Optional[TransferWorker] = None
         self._active_thumb_workers: list[ThumbnailWorker] = []
+        self._preview_media_worker: Optional[PreviewMediaWorker] = None
+        self._media_player = None
+        self._audio_output = None
+        self._current_media_path: Optional[Path] = None
 
         self._build_ui()
 
@@ -401,6 +491,17 @@ class MainWindow(QMainWindow):
         self._kind_filter.currentIndexChanged.connect(self._apply_filters)
         filter_row.addWidget(self._kind_filter)
 
+        # Media origin filter (identify Screenshots, Downloaded/Saved non-iPhone media, Camera shots, etc.)
+        self._origin_filter = QComboBox()
+        self._origin_filter.addItem("All Origins", "all")
+        self._origin_filter.addItem("Screenshots", MediaOrigin.SCREENSHOT.value)
+        self._origin_filter.addItem("Downloaded / Saved (Non-iPhone)", MediaOrigin.DOWNLOADED.value)
+        self._origin_filter.addItem("Screenshots + Downloaded", "cleanup_bundle")
+        self._origin_filter.addItem("iPhone Camera", MediaOrigin.CAMERA.value)
+        self._origin_filter.addItem("Screen Recordings", MediaOrigin.SCREEN_RECORDING.value)
+        self._origin_filter.currentIndexChanged.connect(self._apply_filters)
+        filter_row.addWidget(self._origin_filter)
+
         # Date range filter (prunes WPD YYYYMM folders for instant scanning!)
         self._date_filter_combo = QComboBox()
         for preset in DateFilterPreset:
@@ -477,8 +578,10 @@ class MainWindow(QMainWindow):
         self._browser_splitter = QSplitter(Qt.Orientation.Horizontal)
 
         # File Table
-        self._table = QTableWidget(0, 7)
-        self._table.setHorizontalHeaderLabels(["", "Name", "Type", "Source", "Size", "Modified", "Device Path"])
+        self._table = QTableWidget(0, 8)
+        self._table.setHorizontalHeaderLabels(
+            ["", "Name", "Type", "Origin", "Source", "Size", "Modified", "Device Path"]
+        )
         self._table.setAlternatingRowColors(True)
         self._table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self._table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -492,19 +595,20 @@ class MainWindow(QMainWindow):
         hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
         self._table.setColumnWidth(0, 38)
         hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
-        self._table.setColumnWidth(1, 240)
+        self._table.setColumnWidth(1, 210)
         hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(6, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(7, QHeaderView.ResizeMode.Stretch)
 
         self._browser_splitter.addWidget(self._table)
         self._preview_panel = self._build_preview_panel()
         self._browser_splitter.addWidget(self._preview_panel)
         self._browser_splitter.setStretchFactor(0, 3)
         self._browser_splitter.setStretchFactor(1, 1)
-        self._browser_splitter.setSizes([760, 290])
+        self._browser_splitter.setSizes([740, 320])
 
         layout.addWidget(self._browser_splitter, stretch=1)
         return page
@@ -512,8 +616,8 @@ class MainWindow(QMainWindow):
     def _build_preview_panel(self) -> QFrame:
         panel = QFrame()
         panel.setObjectName("Card")
-        panel.setMinimumWidth(250)
-        panel.setMaximumWidth(380)
+        panel.setMinimumWidth(270)
+        panel.setMaximumWidth(420)
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(14, 14, 14, 14)
         layout.setSpacing(10)
@@ -522,6 +626,10 @@ class MainWindow(QMainWindow):
         heading.setStyleSheet("font-weight: 700; font-size: 14px;")
         layout.addWidget(heading)
 
+        # Stacked area: Page 0 = Thumbnail/Image label, Page 1 = Built-in Video Player
+        self._preview_visual_stack = QStackedWidget()
+        self._preview_visual_stack.setMinimumHeight(210)
+
         self._preview_image_label = QLabel("Select a file to preview")
         self._preview_image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._preview_image_label.setMinimumHeight(210)
@@ -529,14 +637,81 @@ class MainWindow(QMainWindow):
         self._preview_image_label.setStyleSheet(
             "background-color: #070b14; border: 1px solid #1e293b; border-radius: 8px; color: #64748b; padding: 12px;"
         )
-        layout.addWidget(self._preview_image_label)
+        self._preview_visual_stack.addWidget(self._preview_image_label)
+
+        if _HAS_MULTIMEDIA:
+            self._video_widget = QVideoWidget()
+            self._video_widget.setMinimumHeight(210)
+            self._video_widget.setStyleSheet("background-color: #000000; border-radius: 8px;")
+            self._preview_visual_stack.addWidget(self._video_widget)
+
+            self._media_player = QMediaPlayer(self)
+            self._audio_output = QAudioOutput(self)
+            self._media_player.setAudioOutput(self._audio_output)
+            self._media_player.setVideoOutput(self._video_widget)
+            self._media_player.positionChanged.connect(self._on_media_position_changed)
+            self._media_player.durationChanged.connect(self._on_media_duration_changed)
+            self._media_player.playbackStateChanged.connect(self._on_media_state_changed)
+            self._media_player.errorOccurred.connect(self._on_media_error)
+        else:
+            self._video_widget = None
+
+        layout.addWidget(self._preview_visual_stack)
+
+        # Video/Audio playback bar (shown for Video & Audio files)
+        self._media_controls_frame = QFrame()
+        mc_layout = QVBoxLayout(self._media_controls_frame)
+        mc_layout.setContentsMargins(0, 0, 0, 0)
+        mc_layout.setSpacing(6)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(6)
+        self._play_media_btn = QPushButton("▶ Play Video")
+        self._play_media_btn.setObjectName("PrimaryButton")
+        self._play_media_btn.clicked.connect(self._on_play_media_clicked)
+        btn_row.addWidget(self._play_media_btn)
+
+        self._stop_media_btn = QPushButton("⏹ Stop")
+        self._stop_media_btn.setVisible(False)
+        self._stop_media_btn.clicked.connect(self._stop_media_playback)
+        btn_row.addWidget(self._stop_media_btn)
+
+        self._open_ext_player_btn = QPushButton("↗ External")
+        self._open_ext_player_btn.setToolTip("Open this video/audio in your system's default media player")
+        self._open_ext_player_btn.setVisible(False)
+        self._open_ext_player_btn.clicked.connect(self._open_in_external_player)
+        btn_row.addWidget(self._open_ext_player_btn)
+        mc_layout.addLayout(btn_row)
+
+        seek_row = QHBoxLayout()
+        seek_row.setSpacing(6)
+        self._media_slider = QSlider(Qt.Orientation.Horizontal)
+        self._media_slider.setRange(0, 0)
+        self._media_slider.sliderMoved.connect(self._on_media_seek)
+        self._media_slider.setVisible(False)
+        seek_row.addWidget(self._media_slider, stretch=1)
+
+        self._media_time_label = QLabel("00:00 / 00:00")
+        self._media_time_label.setObjectName("MutedText")
+        self._media_time_label.setVisible(False)
+        seek_row.addWidget(self._media_time_label)
+        mc_layout.addLayout(seek_row)
+
+        self._media_status_label = QLabel("")
+        self._media_status_label.setObjectName("MutedText")
+        self._media_status_label.setWordWrap(True)
+        self._media_status_label.setVisible(False)
+        mc_layout.addWidget(self._media_status_label)
+
+        self._media_controls_frame.setVisible(False)
+        layout.addWidget(self._media_controls_frame)
 
         self._preview_name_label = QLabel("—")
         self._preview_name_label.setWordWrap(True)
         self._preview_name_label.setStyleSheet("font-weight: 600; font-size: 13px;")
         layout.addWidget(self._preview_name_label)
 
-        self._preview_meta_label = QLabel("Click any photo or file in the list to inspect details.")
+        self._preview_meta_label = QLabel("Click any photo, video, or file in the list to inspect details.")
         self._preview_meta_label.setObjectName("MutedText")
         self._preview_meta_label.setWordWrap(True)
         layout.addWidget(self._preview_meta_label)
@@ -557,7 +732,9 @@ class MainWindow(QMainWindow):
         layout.setSpacing(10)
 
         # Row 1: Destination + Organization + Collision
-        dest_row = QHBoxLayout()
+        self._dest_row_widget = QWidget()
+        dest_row = QHBoxLayout(self._dest_row_widget)
+        dest_row.setContentsMargins(0, 0, 0, 0)
         dest_row.setSpacing(8)
 
         dest_label = QLabel("Save to:")
@@ -586,16 +763,24 @@ class MainWindow(QMainWindow):
             self._collision_combo.addItem(pol.label, pol)
         dest_row.addWidget(self._collision_combo)
 
-        layout.addLayout(dest_row)
+        layout.addWidget(self._dest_row_widget)
 
-        # Row 2: Delete toggle + Dry Run + Primary Pull button
+        # Row 2: Delete toggles + Dry Run + Primary Action button
         action_row = QHBoxLayout()
         action_row.setSpacing(12)
 
-        self._delete_checkbox = QCheckBox("Delete files from iPhone after verified transfer")
+        self._delete_checkbox = QCheckBox("Delete after verified transfer")
         self._delete_checkbox.setObjectName("DeleteCheckBox")
-        self._delete_checkbox.toggled.connect(self._update_delete_ui)
+        self._delete_checkbox.toggled.connect(self._on_delete_after_toggled)
         action_row.addWidget(self._delete_checkbox)
+
+        self._delete_only_checkbox = QCheckBox("Delete Only (no local copy)")
+        self._delete_only_checkbox.setObjectName("DeleteCheckBox")
+        self._delete_only_checkbox.setToolTip(
+            "Permanently delete selected files directly from the iPhone without copying them to your PC"
+        )
+        self._delete_only_checkbox.toggled.connect(self._on_delete_only_toggled)
+        action_row.addWidget(self._delete_only_checkbox)
 
         self._safety_pill = QLabel("Copy Only (iPhone untouched)")
         self._safety_pill.setObjectName("BadgeSafe")
@@ -812,6 +997,9 @@ class MainWindow(QMainWindow):
         self._folder_filter.setVisible(
             section == FileSection.PHOTOS_VIDEOS and len(self._photo_folders) > 0
         )
+        self._origin_filter.setVisible(
+            section in {FileSection.PHOTOS_VIDEOS, FileSection.ALL_USB_FILES}
+        )
         is_all_usb = section == FileSection.ALL_USB_FILES
         self._root_path_input.setVisible(is_all_usb)
         self._root_go_btn.setVisible(is_all_usb)
@@ -972,11 +1160,19 @@ class MainWindow(QMainWindow):
         kind = self._kind_filter.currentText() if self._kind_filter.isVisible() else "All Types"
         if kind != "All Types" and rf.media_kind != kind:
             return False
+        if self._origin_filter.isVisible():
+            origin_mode = self._origin_filter.currentData()
+            if origin_mode == "cleanup_bundle":
+                if rf.media_origin not in {MediaOrigin.SCREENSHOT, MediaOrigin.DOWNLOADED}:
+                    return False
+            elif origin_mode and origin_mode != "all":
+                if rf.media_origin.value != origin_mode:
+                    return False
         date_spec = self._active_date_filter()
         if not date_spec.matches_datetime(rf.modified_at):
             return False
         if query:
-            haystack = f"{rf.name} {rf.source_label} {rf.remote_path}".lower()
+            haystack = f"{rf.name} {rf.media_origin.label} {rf.source_label} {rf.remote_path}".lower()
             if query not in haystack:
                 return False
         return True
@@ -1021,11 +1217,12 @@ class MainWindow(QMainWindow):
 
         self._table.setItem(row, 1, SortableTableItem(rf.name, rf.name.lower()))
         self._table.setItem(row, 2, SortableTableItem(rf.media_kind, rf.media_kind))
-        self._table.setItem(row, 3, SortableTableItem(rf.source_label, rf.source_label.lower()))
+        self._table.setItem(row, 3, SortableTableItem(rf.media_origin.label, rf.media_origin.label.lower()))
+        self._table.setItem(row, 4, SortableTableItem(rf.source_label, rf.source_label.lower()))
 
         size_item = SortableTableItem(format_bytes(rf.size), rf.size)
         size_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        self._table.setItem(row, 4, size_item)
+        self._table.setItem(row, 5, size_item)
 
         if rf.modified_at:
             mod_str = rf.modified_at.strftime("%Y-%m-%d %H:%M")
@@ -1033,8 +1230,8 @@ class MainWindow(QMainWindow):
         else:
             mod_str = "—"
             mod_ts = 0.0
-        self._table.setItem(row, 5, SortableTableItem(mod_str, mod_ts))
-        self._table.setItem(row, 6, SortableTableItem(rf.remote_path, rf.remote_path.lower()))
+        self._table.setItem(row, 6, SortableTableItem(mod_str, mod_ts))
+        self._table.setItem(row, 7, SortableTableItem(rf.remote_path, rf.remote_path.lower()))
 
     def _populate_table(self, files: list[RemoteFile]) -> None:
         self._updating_table = True
@@ -1063,15 +1260,18 @@ class MainWindow(QMainWindow):
             self._update_preview_for_row(current_row)
 
     def _clear_preview(self) -> None:
+        self._stop_media_playback()
         self._previewed_file = None
         self._preview_image_label.setPixmap(QPixmap())
         self._preview_image_label.setText("Select a file to preview")
         self._preview_name_label.setText("—")
-        self._preview_meta_label.setText("Click any photo or file in the list to inspect details.")
+        self._preview_meta_label.setText("Click any photo, video, or file in the list to inspect details.")
         self._preview_toggle_select_btn.setEnabled(False)
         self._preview_toggle_select_btn.setText("Select This File")
+        self._media_controls_frame.setVisible(False)
 
     def _update_preview_for_row(self, row: int) -> None:
+        self._stop_media_playback()
         chk = self._table.item(row, 0)
         if chk is None:
             self._clear_preview()
@@ -1086,12 +1286,24 @@ class MainWindow(QMainWindow):
         mod_text = rf.modified_at.strftime("%Y-%m-%d %H:%M") if rf.modified_at else "Unknown"
         self._preview_meta_label.setText(
             f"Type: {rf.media_kind}\n"
+            f"Origin: {rf.media_origin.label}\n"
             f"Size: {format_bytes(rf.size)}\n"
             f"Modified: {mod_text}\n"
             f"Source: {rf.source_label}\n"
             f"Path: {rf.remote_path}"
         )
         self._sync_preview_select_button()
+
+        is_playable = rf.media_kind in {"Video", "Audio"}
+        self._media_controls_frame.setVisible(is_playable)
+        if is_playable:
+            self._play_media_btn.setEnabled(True)
+            self._play_media_btn.setText("▶ Play Video" if rf.media_kind == "Video" else "▶ Play Audio")
+            self._stop_media_btn.setVisible(False)
+            self._open_ext_player_btn.setVisible(file_key(rf) in self._preview_media_cache)
+            self._media_slider.setVisible(False)
+            self._media_time_label.setVisible(False)
+            self._media_status_label.setVisible(False)
 
         key = file_key(rf)
         if key in self._thumb_cache:
@@ -1110,6 +1322,157 @@ class MainWindow(QMainWindow):
         worker.finished.connect(lambda w=worker: self._retire_thumb_worker(w))
         self._active_thumb_workers.append(worker)
         worker.start()
+
+    # -------------------------------------------------------- Media Playback
+
+    def _on_play_media_clicked(self) -> None:
+        rf = self._previewed_file
+        if rf is None or rf.media_kind not in {"Video", "Audio"}:
+            return
+
+        # Toggle Play/Pause if this exact media is already loaded in the player
+        if (
+            _HAS_MULTIMEDIA
+            and self._media_player is not None
+            and self._current_media_path is not None
+            and self._preview_media_cache.get(file_key(rf)) == self._current_media_path
+        ):
+            if self._media_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+                self._media_player.pause()
+            else:
+                self._media_player.play()
+            return
+
+        key = file_key(rf)
+        cached_path = self._preview_media_cache.get(key)
+        if cached_path is not None and cached_path.exists():
+            self._start_local_media_playback(rf, cached_path)
+            return
+
+        if self._preview_media_worker and self._preview_media_worker.isRunning():
+            self._preview_media_worker.request_cancel()
+            self._preview_media_worker.wait(1000)
+
+        safe_ext = rf.extension or ".bin"
+        dest_path = self._preview_media_dir / f"preview_{abs(hash(key))}{safe_ext}"
+        self._play_media_btn.setEnabled(False)
+        self._media_status_label.setText(f"Downloading preview ({format_bytes(rf.size)})...")
+        self._media_status_label.setVisible(True)
+
+        self._preview_media_worker = PreviewMediaWorker(
+            self._active_backend, key, rf, dest_path, parent=self
+        )
+        self._preview_media_worker.progress.connect(self._on_preview_media_progress)
+        self._preview_media_worker.ready.connect(self._on_preview_media_ready)
+        self._preview_media_worker.failed.connect(self._on_preview_media_failed)
+        self._preview_media_worker.start()
+
+    def _on_preview_media_progress(self, written: int, total: int) -> None:
+        if total > 0:
+            pct = int((written / total) * 100)
+            self._media_status_label.setText(
+                f"Loading preview: {pct}% ({format_bytes(written)} / {format_bytes(total)})"
+            )
+        else:
+            self._media_status_label.setText(f"Loading preview: {format_bytes(written)}")
+
+    def _on_preview_media_ready(self, key: tuple[str, str], local_path_str: str) -> None:
+        path = Path(local_path_str)
+        self._preview_media_cache[key] = path
+        self._play_media_btn.setEnabled(True)
+        if self._previewed_file is not None and file_key(self._previewed_file) == key:
+            self._start_local_media_playback(self._previewed_file, path)
+
+    def _on_preview_media_failed(self, key: tuple[str, str], message: str) -> None:
+        self._play_media_btn.setEnabled(True)
+        if self._previewed_file is not None and file_key(self._previewed_file) == key:
+            self._media_status_label.setText(f"Preview error: {message}")
+            self._media_status_label.setVisible(True)
+
+    def _start_local_media_playback(self, rf: RemoteFile, local_path: Path) -> None:
+        self._current_media_path = local_path
+        self._open_ext_player_btn.setVisible(True)
+        self._media_status_label.setVisible(False)
+
+        if not _HAS_MULTIMEDIA or self._media_player is None:
+            self._media_status_label.setText("Opening in system player...")
+            self._media_status_label.setVisible(True)
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(local_path)))
+            return
+
+        if rf.media_kind == "Video" and self._video_widget is not None:
+            self._preview_visual_stack.setCurrentIndex(1)
+        else:
+            self._preview_visual_stack.setCurrentIndex(0)
+
+        self._media_slider.setVisible(True)
+        self._media_time_label.setVisible(True)
+        self._stop_media_btn.setVisible(True)
+        self._media_player.setSource(QUrl.fromLocalFile(str(local_path)))
+        self._media_player.play()
+
+    def _stop_media_playback(self) -> None:
+        if self._preview_media_worker and self._preview_media_worker.isRunning():
+            self._preview_media_worker.request_cancel()
+        if _HAS_MULTIMEDIA and self._media_player is not None:
+            self._media_player.stop()
+            self._media_player.setSource(QUrl())
+        self._current_media_path = None
+        if hasattr(self, "_preview_visual_stack"):
+            self._preview_visual_stack.setCurrentIndex(0)
+        if hasattr(self, "_stop_media_btn"):
+            self._stop_media_btn.setVisible(False)
+            self._media_slider.setVisible(False)
+            self._media_time_label.setVisible(False)
+            self._media_status_label.setVisible(False)
+            if self._previewed_file is not None:
+                self._play_media_btn.setEnabled(True)
+                self._play_media_btn.setText(
+                    "▶ Play Video" if self._previewed_file.media_kind == "Video" else "▶ Play Audio"
+                )
+
+    def _open_in_external_player(self) -> None:
+        if self._current_media_path and self._current_media_path.exists():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._current_media_path)))
+        elif self._previewed_file is not None:
+            cached = self._preview_media_cache.get(file_key(self._previewed_file))
+            if cached and cached.exists():
+                QDesktopServices.openUrl(QUrl.fromLocalFile(str(cached)))
+
+    def _on_media_position_changed(self, position: int) -> None:
+        if not self._media_slider.isSliderDown():
+            self._media_slider.setValue(position)
+        dur = self._media_player.duration() if self._media_player is not None else 0
+        self._media_time_label.setText(f"{_format_ms(position)} / {_format_ms(dur)}")
+
+    def _on_media_duration_changed(self, duration: int) -> None:
+        self._media_slider.setRange(0, max(0, duration))
+        pos = self._media_player.position() if self._media_player is not None else 0
+        self._media_time_label.setText(f"{_format_ms(pos)} / {_format_ms(duration)}")
+
+    def _on_media_seek(self, position: int) -> None:
+        if self._media_player is not None:
+            self._media_player.setPosition(position)
+
+    def _on_media_state_changed(self, state) -> None:
+        if not _HAS_MULTIMEDIA:
+            return
+        if state == QMediaPlayer.PlaybackState.PlayingState:
+            self._play_media_btn.setText("⏸ Pause")
+        elif state == QMediaPlayer.PlaybackState.PausedState:
+            self._play_media_btn.setText("▶ Resume")
+        else:
+            if self._previewed_file is not None:
+                self._play_media_btn.setText(
+                    "▶ Play Video" if self._previewed_file.media_kind == "Video" else "▶ Play Audio"
+                )
+
+    def _on_media_error(self, _error, error_string: str) -> None:
+        self._media_status_label.setText(
+            f"In-app playback error ({error_string}). Click '↗ External' to play in your system player."
+        )
+        self._media_status_label.setVisible(True)
+        self._open_ext_player_btn.setVisible(True)
 
     def _retire_thumb_worker(self, worker: ThumbnailWorker) -> None:
         if worker in self._active_thumb_workers:
@@ -1246,12 +1609,34 @@ class MainWindow(QMainWindow):
         self._sync_preview_select_button()
         self._update_delete_ui()
 
+    def _on_delete_after_toggled(self, checked: bool) -> None:
+        if checked and self._delete_only_checkbox.isChecked():
+            self._delete_only_checkbox.blockSignals(True)
+            self._delete_only_checkbox.setChecked(False)
+            self._delete_only_checkbox.blockSignals(False)
+        self._update_delete_ui()
+
+    def _on_delete_only_toggled(self, checked: bool) -> None:
+        if checked and self._delete_checkbox.isChecked():
+            self._delete_checkbox.blockSignals(True)
+            self._delete_checkbox.setChecked(False)
+            self._delete_checkbox.blockSignals(False)
+        self._update_delete_ui()
+
     def _update_delete_ui(self) -> None:
-        delete_on = self._delete_checkbox.isChecked()
+        delete_only = self._delete_only_checkbox.isChecked()
+        delete_after = self._delete_checkbox.isChecked()
         count = len(self._selected_files)
         suffix = f" ({count})" if count > 0 else ""
 
-        if delete_on:
+        self._dest_row_widget.setEnabled(not delete_only)
+
+        if delete_only:
+            self._safety_pill.setText("⚠ DELETE ONLY — No local copy will be saved")
+            self._safety_pill.setObjectName("BadgeDanger")
+            self._pull_btn.setText(f"🗑 Delete Selected from iPhone{suffix}")
+            self._pull_btn.setObjectName("DangerButton")
+        elif delete_after:
             self._safety_pill.setText("⚠ Verify size, then DELETE from iPhone")
             self._safety_pill.setObjectName("BadgeDanger")
             self._pull_btn.setText(f"Pull & Delete Selected{suffix}")
@@ -1283,20 +1668,27 @@ class MainWindow(QMainWindow):
         if not files:
             return
 
-        dest_text = self._dest_input.text().strip()
-        if not dest_text:
-            QMessageBox.warning(self, "Destination Required", "Please select a destination folder first.")
-            return
-
+        delete_only = self._delete_only_checkbox.isChecked()
         delete_after = self._delete_checkbox.isChecked()
         dry_run = self._dry_run_checkbox.isChecked()
         total_bytes = sum(f.size for f in files)
 
-        if delete_after and not dry_run:
+        dest_text = self._dest_input.text().strip()
+        if not delete_only and not dest_text:
+            QMessageBox.warning(self, "Destination Required", "Please select a destination folder first.")
+            return
+
+        if delete_only and not dry_run:
+            if not self._suppress_delete_only_prompt:
+                dlg = DeleteOnlyConfirmDialog(files, self)
+                if dlg.exec() != QDialog.DialogCode.Accepted:
+                    return
+                if dlg.dont_remind_for_session:
+                    self._suppress_delete_only_prompt = True
+        elif delete_after and not dry_run:
             has_dcim = any(f.section == FileSection.PHOTOS_VIDEOS for f in files)
             dcim_note = (
-                "\n\nNote: Camera Roll (/DCIM) deletions remove the underlying files on the device. "
-                "If you use iCloud Photos, test with 1–2 files first."
+                "\n\nNote: If you use iCloud Photos, test with 1–2 files first."
                 if has_dcim
                 else ""
             )
@@ -1314,9 +1706,13 @@ class MainWindow(QMainWindow):
             if reply != QMessageBox.StandardButton.Yes:
                 return
 
+        # Release any active video/audio handle before starting deletes
+        self._stop_media_playback()
+
         options = TransferOptions(
-            destination_dir=Path(dest_text),
+            destination_dir=Path(dest_text) if dest_text else Path.home(),
             delete_after_transfer=delete_after,
+            delete_only=delete_only,
             verify_size=True,
             organization=self._org_combo.currentData(),
             collision_policy=self._collision_combo.currentData(),
@@ -1326,10 +1722,11 @@ class MainWindow(QMainWindow):
         self._set_transfer_busy(True)
         self._progress_bar.setRange(0, len(files))
         self._progress_bar.setValue(0)
-        self._progress_label.setText(f"Starting transfer of {len(files)} file(s)...")
+        verb = "Deleting" if delete_only else "Starting transfer of"
+        self._progress_label.setText(f"{verb} {len(files)} file(s)...")
         self._append_log(
-            f"--- Starting {'DRY RUN ' if dry_run else ''}transfer: {len(files)} file(s), "
-            f"{format_bytes(total_bytes)}, delete_after={delete_after} ---"
+            f"--- Starting {'DRY RUN ' if dry_run else ''}{'DELETE ONLY' if delete_only else 'transfer'}: "
+            f"{len(files)} file(s), {format_bytes(total_bytes)}, delete_after={delete_after} ---"
         )
 
         self._transfer_worker = TransferWorker(self._active_backend, files, options, self)
@@ -1345,7 +1742,8 @@ class MainWindow(QMainWindow):
             self._progress_label.setText("Cancelling after current chunk...")
 
     def _on_transfer_file_started(self, idx: int, total: int, rf: RemoteFile) -> None:
-        self._progress_label.setText(f"[{idx}/{total}] Pulling {rf.name} ({format_bytes(rf.size)})...")
+        action = "Deleting" if self._delete_only_checkbox.isChecked() else "Pulling"
+        self._progress_label.setText(f"[{idx}/{total}] {action} {rf.name} ({format_bytes(rf.size)})...")
 
     def _on_transfer_file_done(self, idx: int, total: int, result: TransferItemResult) -> None:
         self._progress_bar.setValue(idx)
@@ -1355,12 +1753,20 @@ class MainWindow(QMainWindow):
     def _on_transfer_completed(self, summary: TransferSummary) -> None:
         self._set_transfer_busy(False)
         status_word = "Cancelled" if summary.cancelled else "Complete"
-        msg = (
-            f"Transfer {status_word}: {summary.succeeded_count} pulled "
-            f"({format_bytes(summary.total_bytes)}), "
-            f"{summary.deleted_count} deleted from iPhone, "
-            f"{summary.skipped_count} skipped, {summary.failed_count} failed."
-        )
+        if self._delete_only_checkbox.isChecked():
+            msg = (
+                f"Delete {status_word}: {summary.deleted_count} deleted from iPhone, "
+                f"{summary.failed_count} failed."
+            )
+            title_prefix = "Delete"
+        else:
+            msg = (
+                f"Transfer {status_word}: {summary.succeeded_count} pulled "
+                f"({format_bytes(summary.total_bytes)}), "
+                f"{summary.deleted_count} deleted from iPhone, "
+                f"{summary.skipped_count} skipped, {summary.failed_count} failed."
+            )
+            title_prefix = "Transfer"
         self._progress_label.setText(msg)
         self._append_log(msg)
 
@@ -1371,9 +1777,9 @@ class MainWindow(QMainWindow):
 
         if summary.failed_count > 0:
             self._log_toggle_btn.setChecked(True)
-            QMessageBox.warning(self, f"Transfer {status_word} with Errors", msg)
+            QMessageBox.warning(self, f"{title_prefix} {status_word} with Errors", msg)
         else:
-            QMessageBox.information(self, f"Transfer {status_word}", msg)
+            QMessageBox.information(self, f"{title_prefix} {status_word}", msg)
 
     def _set_transfer_busy(self, busy: bool) -> None:
         self._pull_btn.setEnabled(not busy and len(self._selected_files) > 0)
@@ -1381,6 +1787,7 @@ class MainWindow(QMainWindow):
         self._progress_bar.setVisible(True)
         self._progress_label.setVisible(True)
         self._delete_checkbox.setEnabled(not busy)
+        self._delete_only_checkbox.setEnabled(not busy)
         self._dry_run_checkbox.setEnabled(not busy)
         self._demo_btn.setEnabled(not busy)
         self._refresh_devices_btn.setEnabled(not busy)
@@ -1394,15 +1801,23 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------ Cleanup
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
+        self._stop_media_playback()
         if self._section_worker and self._section_worker.isRunning():
             self._section_worker.request_cancel()
         if self._transfer_worker and self._transfer_worker.isRunning():
             self._transfer_worker.request_cancel()
             self._transfer_worker.wait(3000)
-        for worker in (self._scan_worker, self._connect_worker, self._section_worker, *list(self._active_thumb_workers)):
+        for worker in (
+            self._scan_worker,
+            self._connect_worker,
+            self._section_worker,
+            self._preview_media_worker,
+            *list(self._active_thumb_workers),
+        ):
             if worker and worker.isRunning():
                 worker.wait(2000)
         self._ios_backend.close()
         if self._demo_backend is not None:
             self._demo_backend.cleanup()
+        shutil.rmtree(self._preview_media_dir, ignore_errors=True)
         super().closeEvent(event)

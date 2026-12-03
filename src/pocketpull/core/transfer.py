@@ -111,7 +111,7 @@ class TransferEngine:
         summary = TransferSummary()
         total = len(files)
 
-        if not options.dry_run:
+        if not options.dry_run and not options.delete_only:
             options.destination_dir.mkdir(parents=True, exist_ok=True)
 
         for idx, rf in enumerate(files, start=1):
@@ -142,6 +142,39 @@ class TransferEngine:
         options: TransferOptions,
         cb: TransferCallbacks,
     ) -> TransferItemResult:
+        if options.delete_only:
+            if options.dry_run:
+                if cb.on_log:
+                    cb.on_log(f"[Dry Run] WOULD DELETE ONLY (no copy): {rf.remote_path}")
+                return TransferItemResult(
+                    remote_file=rf,
+                    status=TransferStatus.DELETED_ONLY,
+                    local_path=None,
+                    bytes_transferred=0,
+                    verified=False,
+                    deleted_remote=False,
+                )
+            try:
+                self._backend.delete_file(rf)
+            except Exception as exc:
+                if cb.on_log:
+                    cb.on_log(f"ERROR deleting {rf.remote_path}: {exc}")
+                return TransferItemResult(
+                    remote_file=rf,
+                    status=TransferStatus.FAILED,
+                    error=f"Delete failed: {exc}",
+                )
+            if cb.on_log:
+                cb.on_log(f"Deleted from iPhone (no local copy): {rf.remote_path}")
+            return TransferItemResult(
+                remote_file=rf,
+                status=TransferStatus.DELETED_ONLY,
+                local_path=None,
+                bytes_transferred=0,
+                verified=False,
+                deleted_remote=True,
+            )
+
         raw_target = resolve_target_path(rf, options)
         final_target = apply_collision_policy(raw_target, options.collision_policy)
 

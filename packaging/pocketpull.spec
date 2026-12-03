@@ -25,6 +25,8 @@ hiddenimports = [
     "pocketpull.core.thumbnails",
     "pillow_heif",
     "PIL._tkinter_finder",
+    "PySide6.QtMultimedia",
+    "PySide6.QtMultimediaWidgets",
 ]
 
 # Include pymobiledevice3 submodules & data files needed at runtime
@@ -61,8 +63,6 @@ excludes = [
     "PySide6.Qt3DRender",
     "PySide6.QtCharts",
     "PySide6.QtDataVisualization",
-    "PySide6.QtMultimedia",
-    "PySide6.QtMultimediaWidgets",
     "PySide6.QtSensors",
     "PySide6.QtBluetooth",
     "PySide6.QtPositioning",

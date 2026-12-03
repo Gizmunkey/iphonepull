@@ -52,6 +52,27 @@ def test_gui_demo_mode_loads_sections_and_toggles_delete() -> None:
         assert "Pull & Delete Selected" in win._pull_btn.text()
         assert win._pull_btn.objectName() == "DangerButton"
 
+        # Toggle Delete Only and verify mutual exclusion & destination disabled
+        win._delete_only_checkbox.setChecked(True)
+        assert not win._delete_checkbox.isChecked()
+        assert not win._dest_row_widget.isEnabled()
+        assert "Delete Selected from iPhone" in win._pull_btn.text()
+
+        # Filter by Screenshots and verify only screenshots remain visible
+        idx_ss = win._origin_filter.findData("screenshot")
+        assert idx_ss >= 0
+        win._origin_filter.setCurrentIndex(idx_ss)
+        assert win._table.rowCount() >= 2
+        assert all(f.name.upper().endswith(".PNG") for f in win._visible_files)
+
+        # Reset Origin filter, select a Video row, and verify Play Video control appears
+        win._origin_filter.setCurrentIndex(0)
+        video_row = next(i for i, f in enumerate(win._visible_files) if f.media_kind == "Video")
+        win._table.selectRow(video_row)
+        win._update_preview_for_row(video_row)
+        assert win._media_controls_frame.isVisible()
+        assert "Play Video" in win._play_media_btn.text()
+
         # Switch to App Documents and ensure app filter becomes visible & files load
         win._select_section(FileSection.APP_DOCUMENTS)
         assert win._app_filter.isVisible()

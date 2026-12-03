@@ -10,6 +10,31 @@ import re
 from typing import Optional
 
 _YYYYMM_RE = re.compile(r"(?:^|/)((?:19|20)\d{2})(0[1-9]|1[0-2])(?:[^0-9]|$)")
+_IPHONE_CAMERA_STEM_RE = re.compile(r"^(?:IMG_E?\d{4,}|FullSizeRender|DSC_?\d{4,})$", re.IGNORECASE)
+_IOS_SAVED_RANDOM_RE = re.compile(r"^[A-Z]{4}\d{4}$")
+_SCREEN_RECORDING_RE = re.compile(r"^(?:RPReplay_|ScreenRecording_)", re.IGNORECASE)
+
+
+class MediaOrigin(str, Enum):
+    """Best-effort classification of where an iOS photo/video originated."""
+
+    CAMERA = "camera"
+    SCREENSHOT = "screenshot"
+    SCREEN_RECORDING = "screen_recording"
+    DOWNLOADED = "downloaded"
+    EDIT_SIDECAR = "edit_sidecar"
+    OTHER = "other"
+
+    @property
+    def label(self) -> str:
+        return {
+            MediaOrigin.CAMERA: "iPhone Camera",
+            MediaOrigin.SCREENSHOT: "Screenshot",
+            MediaOrigin.SCREEN_RECORDING: "Screen Recording",
+            MediaOrigin.DOWNLOADED: "Downloaded / Saved",
+            MediaOrigin.EDIT_SIDECAR: "Edit Metadata",
+            MediaOrigin.OTHER: "Other / App File",
+        }[self]
 
 
 class DateFilterPreset(str, Enum):
@@ -237,13 +262,49 @@ class RemoteFile:
             return "Archive"
         return "File"
 
+    @property
+    def media_origin(self) -> MediaOrigin:
+        """Classify whether a media file is an iPhone Camera shot, Screenshot, Screen Recording, or Downloaded/Saved."""
+        ext = self.extension
+        stem = Path(self.name).stem
+        low_name = self.name.lower()
+
+        if ext in {".aae", ".xmp"}:
+            return MediaOrigin.EDIT_SIDECAR
+
+        if self.media_kind not in {"Photo", "Video"}:
+            return MediaOrigin.OTHER
+
+        # Screen recordings (iOS ReplayKit)
+        if _SCREEN_RECORDING_RE.match(stem) or "screen recording" in low_name:
+            return MediaOrigin.SCREEN_RECORDING
+
+        # Screenshots: iOS saves screenshots as IMG_####.PNG (camera never produces PNG)
+        if "screenshot" in low_name or (ext == ".png" and _IPHONE_CAMERA_STEM_RE.match(stem)):
+            return MediaOrigin.SCREENSHOT
+
+        # Explicit downloaded / saved / third-party media patterns:
+        # - 4 random letters + 4 digits (e.g. CQQV0258.JPG, QXRO0067.MOV) assigned by iOS to saved media
+        # - Formats the iPhone camera never shoots natively (.mp4, .gif, .webp, .bmp, non-IMG .png)
+        if _IOS_SAVED_RANDOM_RE.match(stem):
+            return MediaOrigin.DOWNLOADED
+        if ext in {".gif", ".webp", ".bmp", ".mp4", ".m4v", ".avi", ".mkv", ".png"}:
+            return MediaOrigin.DOWNLOADED
+
+        # Standard iPhone Camera naming (IMG_1234.HEIC / .JPG / .MOV / .DNG, IMG_E1234.JPG)
+        if _IPHONE_CAMERA_STEM_RE.match(stem):
+            return MediaOrigin.CAMERA
+
+        return MediaOrigin.DOWNLOADED
+
 
 @dataclass(slots=True)
 class TransferOptions:
-    """Configuration for a pull (and optional delete) job."""
+    """Configuration for a pull (and optional delete) or delete-only job."""
 
     destination_dir: Path
     delete_after_transfer: bool = False
+    delete_only: bool = False
     verify_size: bool = True
     organization: OrganizationMode = OrganizationMode.PRESERVE_STRUCTURE
     collision_policy: CollisionPolicy = CollisionPolicy.RENAME
@@ -255,6 +316,7 @@ class TransferStatus(str, Enum):
 
     COPIED = "copied"
     MOVED = "moved"  # copied, verified, and deleted from iPhone
+    DELETED_ONLY = "deleted_only"  # deleted directly from iPhone without copying
     SKIPPED = "skipped"
     FAILED = "failed"
     CANCELLED = "cancelled"
@@ -286,7 +348,11 @@ class TransferSummary:
 
     @property
     def succeeded_count(self) -> int:
-        return sum(1 for r in self.results if r.status in {TransferStatus.COPIED, TransferStatus.MOVED})
+        return sum(
+            1
+            for r in self.results
+            if r.status in {TransferStatus.COPIED, TransferStatus.MOVED, TransferStatus.DELETED_ONLY}
+        )
 
     @property
     def deleted_count(self) -> int:

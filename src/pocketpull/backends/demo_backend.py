@@ -52,6 +52,10 @@ class DemoDeviceBackend(DeviceBackend):
             (afc_root / "DCIM/100APPLE/IMG_0144.MOV", 14_200_000, 3),
             (afc_root / "DCIM/101APPLE/IMG_0201.HEIC", 3_110_400, 15),
             (afc_root / "DCIM/101APPLE/IMG_0202.PNG", 940_220, 20),
+            (afc_root / "DCIM/101APPLE/IMG_0203.PNG", 720_100, 21),
+            (afc_root / "DCIM/101APPLE/CQQV0258.JPG", 580_000, 18),
+            (afc_root / "DCIM/101APPLE/QXRO0067.MOV", 4_450_000, 22),
+            (afc_root / "DCIM/101APPLE/RPReplay_Final1730001234.MP4", 6_150_000, 25),
             (afc_root / "DCIM/101APPLE/IMG_0205.MP4", 8_650_000, 35),
             # Voice Memos (/Recordings)
             (afc_root / "Recordings/20261128 091502-Meeting Notes.m4a", 1_420_000, 4),
@@ -78,6 +82,8 @@ class DemoDeviceBackend(DeviceBackend):
             "IMG_0143.JPG": ((234, 88, 12), "JPEG"),
             "IMG_0201.HEIC": ((16, 185, 129), "HEIF"),
             "IMG_0202.PNG": ((139, 92, 246), "PNG"),
+            "IMG_0203.PNG": ((236, 72, 153), "PNG"),
+            "CQQV0258.JPG": ((245, 158, 11), "JPEG"),
         }
 
         chunk = (b"POCKETPULL_DEMO_DATA_" * 512)
