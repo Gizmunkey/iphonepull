@@ -10,7 +10,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtWidgets import QApplication
 
 from pocketpull.core.models import FileSection
-from pocketpull.gui.main_window import MainWindow
+from pocketpull.gui.main_window import AppleUsbSetupDialog, MainWindow
 from pocketpull.gui.theme import DARK_STYLESHEET
 
 
@@ -82,6 +82,13 @@ def test_gui_demo_mode_loads_sections_and_toggles_delete() -> None:
             and (win._section_worker is None or not win._section_worker.isRunning())
             and win._table.rowCount() > 0,
         )
+
+        # Verify Apple USB Setup dialog instantiates cleanly on current OS
+        dlg = AppleUsbSetupDialog(parent=win)
+        dlg.show()
+        app.processEvents()
+        assert dlg._status_badge.text()
+        dlg.close()
 
         # Switch to Voice Memos and verify files load
         win._select_section(FileSection.VOICE_MEMOS)

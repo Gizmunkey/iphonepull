@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from pathlib import Path
+import subprocess
+import sys
 import threading
 from typing import Optional
 
@@ -223,3 +225,45 @@ class PreviewMediaWorker(QThread):
             if part.exists():
                 part.unlink(missing_ok=True)
             self.failed.emit(self._file_key, str(exc))
+
+
+class CommandInstallWorker(QThread):
+    """Runs an external installer command (e.g. winget) off the UI thread and streams output."""
+
+    output_line = Signal(str)
+    finished_code = Signal(int)
+
+    def __init__(self, command: list[str], parent=None) -> None:
+        super().__init__(parent)
+        self._command = command
+        self._proc: Optional[subprocess.Popen[str]] = None
+
+    def request_cancel(self) -> None:
+        if self._proc is not None and self._proc.poll() is None:
+            try:
+                self._proc.terminate()
+            except OSError:
+                pass
+
+    def run(self) -> None:
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+        try:
+            self._proc = subprocess.Popen(
+                self._command,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=creationflags,
+            )
+            assert self._proc.stdout is not None
+            for raw_line in self._proc.stdout:
+                line = raw_line.strip()
+                if line:
+                    self.output_line.emit(line)
+            rc = self._proc.wait()
+            self.finished_code.emit(rc)
+        except Exception as exc:
+            self.output_line.emit(f"Installer failed to start: {exc}")
+            self.finished_code.emit(1)

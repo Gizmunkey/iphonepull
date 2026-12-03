@@ -102,3 +102,24 @@ def test_date_filter_presets_and_folder_pruning() -> None:
     assert f_yr.matches_datetime(datetime(2023, 1, 1), now=now) is False
     assert f_yr.matches_folder_name("Internal Storage/202208_a", now=now) is True
     assert f_yr.matches_folder_name("Internal Storage/202308_a", now=now) is False
+
+
+def test_usbmux_setup_helpers() -> None:
+    from pocketpull.core.usbmux_setup import (
+        APPLE_DEVICES_MSSTORE_ID,
+        get_usbmux_status,
+        linux_install_command,
+        windows_apple_devices_winget_cmd,
+    )
+
+    st = get_usbmux_status()
+    assert isinstance(st.available, bool)
+    assert len(st.summary) > 0
+    assert len(st.detail) > 0
+
+    cmd = windows_apple_devices_winget_cmd()
+    assert APPLE_DEVICES_MSSTORE_ID in cmd
+    assert "--source" in cmd and "msstore" in cmd
+
+    distro, linux_cmd = linux_install_command()
+    assert distro and "usbmuxd" in linux_cmd

@@ -7,11 +7,12 @@ from datetime import datetime
 from pathlib import Path
 import re
 import shutil
+import sys
 import tempfile
 from typing import Optional
 
 from PySide6.QtCore import Qt, QUrl
-from PySide6.QtGui import QDesktopServices, QPixmap
+from PySide6.QtGui import QDesktopServices, QGuiApplication, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -67,7 +68,16 @@ from pocketpull.core.models import (
     TransferSummary,
     format_bytes,
 )
+from pocketpull.core.usbmux_setup import (
+    get_usbmux_status,
+    has_winget,
+    is_usbmux_running,
+    linux_install_command,
+    open_microsoft_store_apple_devices,
+    windows_apple_devices_winget_cmd,
+)
 from pocketpull.gui.workers import (
+    CommandInstallWorker,
     ConnectWorker,
     DeviceScanWorker,
     PreviewMediaWorker,
@@ -170,6 +180,217 @@ class DeleteOnlyConfirmDialog(QDialog):
     @property
     def dont_remind_for_session(self) -> bool:
         return self._dont_remind_cb.isChecked()
+
+
+class AppleUsbSetupDialog(QDialog):
+    """Guided one-click installer / setup dialog for Apple USB Support (usbmuxd)."""
+
+    def __init__(self, on_refresh_devices=None, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(f"{__app_name__} — Apple USB Support (usbmuxd)")
+        self.resize(580, 430)
+        self._on_refresh_devices = on_refresh_devices
+        self._install_worker: Optional[CommandInstallWorker] = None
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 20, 20, 20)
+        layout.setSpacing(12)
+
+        title = QLabel("Enable Full iPhone USB Support (usbmuxd)")
+        title.setObjectName("SectionTitle")
+        layout.addWidget(title)
+
+        self._status_badge = QLabel("")
+        layout.addWidget(self._status_badge)
+
+        self._detail_label = QLabel("")
+        self._detail_label.setWordWrap(True)
+        self._detail_label.setObjectName("MutedText")
+        layout.addWidget(self._detail_label)
+
+        # Platform-specific install controls
+        if sys.platform == "win32":
+            win_box = QFrame()
+            win_box.setObjectName("Card")
+            w_layout = QVBoxLayout(win_box)
+            w_layout.setContentsMargins(14, 14, 14, 14)
+            w_layout.setSpacing(10)
+
+            win_heading = QLabel("Windows: Install Apple's Official \"Apple Devices\" App")
+            win_heading.setStyleSheet("font-weight: 600;")
+            w_layout.addWidget(win_heading)
+
+            win_note = QLabel(
+                "Apple Devices is Apple's free official app on the Microsoft Store. "
+                "Installing it adds Apple Mobile Device Support (usbmuxd), unlocking Voice Memos, "
+                "App Documents, Downloads & Media, and faster full-library USB scanning."
+            )
+            win_note.setWordWrap(True)
+            win_note.setObjectName("MutedText")
+            w_layout.addWidget(win_note)
+
+            btn_row = QHBoxLayout()
+            btn_row.setSpacing(8)
+
+            self._winget_btn = QPushButton("⬇ Install Apple Devices Now (Winget)")
+            self._winget_btn.setObjectName("PrimaryButton")
+            self._winget_btn.setEnabled(has_winget())
+            if not has_winget():
+                self._winget_btn.setToolTip("winget was not found on this system — use Microsoft Store instead")
+            self._winget_btn.clicked.connect(self._run_winget_install)
+            btn_row.addWidget(self._winget_btn)
+
+            self._store_btn = QPushButton("🛍 Open in Microsoft Store")
+            self._store_btn.clicked.connect(self._open_ms_store)
+            btn_row.addWidget(self._store_btn)
+            btn_row.addStretch()
+            w_layout.addLayout(btn_row)
+
+            self._install_log = QPlainTextEdit()
+            self._install_log.setObjectName("TransferLog")
+            self._install_log.setReadOnly(True)
+            self._install_log.setMaximumHeight(125)
+            self._install_log.setVisible(False)
+            w_layout.addWidget(self._install_log)
+
+            layout.addWidget(win_box)
+
+        elif sys.platform == "darwin":
+            mac_box = QFrame()
+            mac_box.setObjectName("Card")
+            m_layout = QVBoxLayout(mac_box)
+            m_layout.setContentsMargins(14, 14, 14, 14)
+            m_layout.setSpacing(8)
+            mac_lbl = QLabel(
+                "<b>macOS includes Apple USB support out of the box.</b><br><br>"
+                "If your iPhone isn't appearing:<br>"
+                "1. Unplug and reconnect the USB cable.<br>"
+                "2. Unlock your iPhone and tap <b>Trust This Computer</b>.<br>"
+                "3. Click <b>Check Status & Refresh Devices</b> below."
+            )
+            mac_lbl.setWordWrap(True)
+            mac_lbl.setTextFormat(Qt.TextFormat.RichText)
+            m_layout.addWidget(mac_lbl)
+            layout.addWidget(mac_box)
+
+        else:
+            distro, cmd = linux_install_command()
+            linux_box = QFrame()
+            linux_box.setObjectName("Card")
+            l_layout = QVBoxLayout(linux_box)
+            l_layout.setContentsMargins(14, 14, 14, 14)
+            l_layout.setSpacing(8)
+
+            l_head = QLabel(f"Linux ({distro}): Install & Enable usbmuxd")
+            l_head.setStyleSheet("font-weight: 600;")
+            l_layout.addWidget(l_head)
+
+            l_note = QLabel(
+                "Run this command in your terminal to install and start the open-source usbmuxd daemon:"
+            )
+            l_note.setWordWrap(True)
+            l_note.setObjectName("MutedText")
+            l_layout.addWidget(l_note)
+
+            cmd_row = QHBoxLayout()
+            self._linux_cmd_input = QLineEdit(cmd)
+            self._linux_cmd_input.setReadOnly(True)
+            cmd_row.addWidget(self._linux_cmd_input, stretch=1)
+
+            copy_btn = QPushButton("📋 Copy Command")
+            copy_btn.setObjectName("PrimaryButton")
+            copy_btn.clicked.connect(self._copy_linux_cmd)
+            cmd_row.addWidget(copy_btn)
+            l_layout.addLayout(cmd_row)
+
+            layout.addWidget(linux_box)
+
+        layout.addStretch()
+
+        footer = QHBoxLayout()
+        self._recheck_btn = QPushButton("↻ Check Status & Refresh Devices")
+        self._recheck_btn.clicked.connect(self._recheck_and_refresh)
+        footer.addWidget(self._recheck_btn)
+        footer.addStretch()
+
+        close_btn = QPushButton("Close")
+        close_btn.clicked.connect(self.accept)
+        footer.addWidget(close_btn)
+        layout.addLayout(footer)
+
+        self._refresh_status_ui()
+
+    def _refresh_status_ui(self) -> None:
+        st = get_usbmux_status()
+        if st.available:
+            self._status_badge.setText(f"✓  {st.summary}")
+            self._status_badge.setObjectName("BadgeSafe")
+        else:
+            self._status_badge.setText(f"⚡  {st.summary}")
+            self._status_badge.setObjectName("BadgeInfo")
+        self._status_badge.style().unpolish(self._status_badge)
+        self._status_badge.style().polish(self._status_badge)
+        self._detail_label.setText(st.detail)
+
+    def _open_ms_store(self) -> None:
+        err = open_microsoft_store_apple_devices()
+        if err:
+            QMessageBox.warning(self, "Could Not Open Microsoft Store", err)
+        elif hasattr(self, "_install_log"):
+            self._install_log.setVisible(True)
+            self._install_log.appendPlainText(
+                "Opened Microsoft Store to Apple Devices. Click 'Get' / 'Install', then click "
+                "'Check Status & Refresh Devices' once finished."
+            )
+
+    def _run_winget_install(self) -> None:
+        if self._install_worker and self._install_worker.isRunning():
+            return
+        cmd = windows_apple_devices_winget_cmd()
+        self._install_log.setVisible(True)
+        self._install_log.clear()
+        self._install_log.appendPlainText(f"Running: {' '.join(cmd)}")
+        self._winget_btn.setEnabled(False)
+        self._winget_btn.setText("Installing Apple Devices...")
+
+        self._install_worker = CommandInstallWorker(cmd, self)
+        self._install_worker.output_line.connect(self._install_log.appendPlainText)
+        self._install_worker.finished_code.connect(self._on_winget_done)
+        self._install_worker.start()
+
+    def _on_winget_done(self, code: int) -> None:
+        self._winget_btn.setEnabled(has_winget())
+        self._winget_btn.setText("⬇ Install Apple Devices Now (Winget)")
+        if code == 0:
+            self._install_log.appendPlainText(
+                "\nInstallation completed! Checking Apple USB service status..."
+            )
+            self._recheck_and_refresh()
+        else:
+            self._install_log.appendPlainText(
+                f"\nwinget exited with code {code}. You can also click 'Open in Microsoft Store' above."
+            )
+
+    def _copy_linux_cmd(self) -> None:
+        cb = QGuiApplication.clipboard()
+        if cb is not None:
+            cb.setText(self._linux_cmd_input.text())
+        QMessageBox.information(
+            self,
+            "Copied",
+            "Command copied to clipboard! Run it in your terminal, then click 'Check Status & Refresh Devices'.",
+        )
+
+    def _recheck_and_refresh(self) -> None:
+        self._refresh_status_ui()
+        if self._on_refresh_devices is not None:
+            self._on_refresh_devices()
+
+    def closeEvent(self, event) -> None:  # type: ignore[override]
+        if self._install_worker and self._install_worker.isRunning():
+            self._install_worker.request_cancel()
+            self._install_worker.wait(2000)
+        super().closeEvent(event)
 
 
 class HelpDialog(QDialog):
@@ -391,6 +612,12 @@ class MainWindow(QMainWindow):
         q_layout.addWidget(self._clear_all_selected_btn)
         layout.addWidget(self._queue_card)
 
+        self._apple_usb_btn = QPushButton("⚡ Enable Full USB Mode")
+        self._apple_usb_btn.setToolTip("Check or install Apple USB Support (usbmuxd) for Voice Memos, App Documents, and Downloads")
+        self._apple_usb_btn.clicked.connect(self._open_apple_usb_setup_dialog)
+        layout.addWidget(self._apple_usb_btn)
+        self._refresh_apple_usb_button()
+
         help_btn = QPushButton("ℹ USB Setup & Safety Guide")
         help_btn.clicked.connect(self._open_help_dialog)
         layout.addWidget(help_btn)
@@ -572,6 +799,12 @@ class MainWindow(QMainWindow):
         self._stop_scan_btn.setVisible(False)
         self._stop_scan_btn.clicked.connect(self._stop_section_scan)
         scan_row.addWidget(self._stop_scan_btn)
+
+        self._unlock_usb_btn = QPushButton("⚡ Install Apple USB Support")
+        self._unlock_usb_btn.setObjectName("PrimaryButton")
+        self._unlock_usb_btn.setVisible(False)
+        self._unlock_usb_btn.clicked.connect(self._open_apple_usb_setup_dialog)
+        scan_row.addWidget(self._unlock_usb_btn)
         layout.addLayout(scan_row)
 
         # Splitter: File Table + Right Preview Panel
@@ -1106,6 +1339,7 @@ class MainWindow(QMainWindow):
         self._scan_status_label.setText(f"Scanning {self._current_section.label}...")
         self._scan_status_label.setVisible(True)
         self._stop_scan_btn.setVisible(True)
+        self._unlock_usb_btn.setVisible(False)
 
         self._section_worker = SectionScanWorker(
             self._active_backend,
@@ -1151,6 +1385,8 @@ class MainWindow(QMainWindow):
         self._refresh_section_btn.setEnabled(True)
         self._stop_scan_btn.setVisible(False)
         self._scan_status_label.setText(f"Error: {message}")
+        self._scan_status_label.setVisible(True)
+        self._unlock_usb_btn.setVisible("usbmuxd" in message.lower() or "apple devices" in message.lower())
         self._append_log(f"Scan error in {self._current_section.label}: {message}")
 
     # ------------------------------------------------------------ Table & Selection
@@ -1797,6 +2033,21 @@ class MainWindow(QMainWindow):
 
     def _open_help_dialog(self) -> None:
         HelpDialog(self).exec()
+
+    def _refresh_apple_usb_button(self) -> None:
+        if is_usbmux_running():
+            self._apple_usb_btn.setText("✓ Apple USB Ready")
+        else:
+            self._apple_usb_btn.setText("⚡ Enable Full USB Mode")
+
+    def _open_apple_usb_setup_dialog(self) -> None:
+        def _refresh() -> None:
+            self._refresh_apple_usb_button()
+            if not self._demo_mode:
+                self._refresh_devices()
+
+        AppleUsbSetupDialog(on_refresh_devices=_refresh, parent=self).exec()
+        self._refresh_apple_usb_button()
 
     # ------------------------------------------------------------ Cleanup
 
