@@ -9,7 +9,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QApplication
 
-from pocketpull.core.models import FileSection
+from datetime import datetime
+from pocketpull.core.models import DateFilterPreset, FileSection, RemoteFile
 from pocketpull.gui.main_window import AppleUsbSetupDialog, MainWindow
 from pocketpull.gui.theme import DARK_STYLESHEET
 
@@ -98,6 +99,57 @@ def test_gui_demo_mode_loads_sections_and_toggles_delete() -> None:
             and (win._section_worker is None or not win._section_worker.isRunning())
             and win._table.rowCount() > 0,
         )
+    finally:
+        win.close()
+        app.processEvents()
+
+
+def test_gui_large_custom_year_streaming_does_not_hang() -> None:
+    app = QApplication.instance() or QApplication([])
+    app.setStyleSheet(DARK_STYLESHEET)
+
+    win = MainWindow(start_demo=True)
+    win.show()
+    try:
+        assert _pump_events(app, lambda: win._table.rowCount() > 0)
+
+        # Switch to Custom Year and stream 5,000 rows in 10 batches — must finish fast with no UI freeze!
+        idx_custom = win._date_filter_combo.findData(DateFilterPreset.CUSTOM_YEAR)
+        assert idx_custom >= 0
+        win._date_filter_combo.setCurrentIndex(idx_custom)
+        win._custom_year_combo.setCurrentText("2024")
+        app.processEvents()
+
+        win._section_files = []
+        win._visible_files = []
+        win._populate_table([])
+        win._table.setSortingEnabled(False)
+        gen = win._scan_generation
+        dt_2024 = datetime(2024, 6, 15, 12, 0, 0)
+
+        t0 = time.monotonic()
+        all_items: list[RemoteFile] = []
+        for b_idx in range(10):
+            batch = [
+                RemoteFile(
+                    remote_path=f"/Internal Storage/202406_a/IMG_{b_idx:02d}{i:03d}.JPG",
+                    name=f"IMG_{b_idx:02d}{i:03d}.JPG",
+                    size=1_500_000,
+                    modified_at=dt_2024,
+                    section=FileSection.PHOTOS_VIDEOS,
+                    relative_path=f"202406_a/IMG_{b_idx:02d}{i:03d}.JPG",
+                    source_label="202406_a",
+                )
+                for i in range(500)
+            ]
+            all_items.extend(batch)
+            win._on_section_batch(gen, FileSection.PHOTOS_VIDEOS, batch)
+        win._on_section_loaded(gen, FileSection.PHOTOS_VIDEOS, all_items)
+        app.processEvents()
+        elapsed = time.monotonic() - t0
+
+        assert win._table.rowCount() == 5000
+        assert elapsed < 5.0, f"5,000-row Custom Year streaming took too long: {elapsed:.2f}s"
     finally:
         win.close()
         app.processEvents()

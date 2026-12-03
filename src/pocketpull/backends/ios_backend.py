@@ -67,7 +67,7 @@ class IOSDeviceBackend(DeviceBackend):
         from pymobiledevice3 import usbmux
         from pymobiledevice3.lockdown import create_using_usbmux
 
-        mux_devices = await usbmux.list_devices()
+        mux_devices = await asyncio.wait_for(usbmux.list_devices(), timeout=4.0)
         seen: dict[str, DeviceInfo] = {}
 
         # Prefer USB entries over Network entries for the same UDID
@@ -83,11 +83,16 @@ class IOSDeviceBackend(DeviceBackend):
             free_disk: Optional[int] = None
 
             try:
-                async with await create_using_usbmux(
-                    serial=mux_dev.serial,
-                    connection_type=mux_dev.connection_type,
-                    autopair=True,
-                ) as lockdown:
+                lockdown = await asyncio.wait_for(
+                    create_using_usbmux(
+                        serial=mux_dev.serial,
+                        connection_type=mux_dev.connection_type,
+                        autopair=False,
+                        pair_timeout=2.0,
+                    ),
+                    timeout=4.0,
+                )
+                async with lockdown:
                     name = await lockdown.get_value(key="DeviceName") or name
                     product_type = await lockdown.get_value(key="ProductType") or ""
                     product_version = await lockdown.get_value(key="ProductVersion") or ""

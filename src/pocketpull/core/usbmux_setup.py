@@ -172,6 +172,28 @@ def is_apple_devices_installed() -> bool:
     """Return True if Microsoft Store Apple Devices (`AppleInc.AppleDevices`) is installed on Windows."""
     if sys.platform != "win32":
         return False
+    # Fast (<1ms) Windows Registry check for the installed AppX package — avoids spawning PowerShell!
+    try:
+        import winreg
+
+        key_path = (
+            r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion"
+            r"\AppModel\Repository\Packages"
+        )
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path) as key:
+            idx = 0
+            while True:
+                try:
+                    sub = winreg.EnumKey(key, idx)
+                except OSError:
+                    break
+                if sub.startswith("AppleInc.AppleDevices_"):
+                    return True
+                idx += 1
+        return False
+    except OSError:
+        pass
+
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
         res = subprocess.run(

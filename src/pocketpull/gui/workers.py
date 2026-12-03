@@ -72,15 +72,16 @@ class ConnectWorker(QThread):
 class SectionScanWorker(QThread):
     """Scans a file section on the connected iPhone with streaming batches and cancel support."""
 
-    status_updated = Signal(str)
-    files_batch = Signal(object, list)  # FileSection, list[RemoteFile]
-    files_loaded = Signal(object, list)  # FileSection, list[RemoteFile]
-    failed = Signal(str)
+    status_updated = Signal(int, str)  # generation, status
+    files_batch = Signal(int, object, list)  # generation, FileSection, list[RemoteFile]
+    files_loaded = Signal(int, object, list)  # generation, FileSection, list[RemoteFile]
+    failed = Signal(int, str)  # generation, error
 
     def __init__(
         self,
         backend: DeviceBackend,
         section: FileSection,
+        generation: int = 0,
         app_bundle_id: Optional[str] = None,
         root_path: Optional[str] = None,
         date_filter: Optional[DateFilterSpec] = None,
@@ -89,6 +90,7 @@ class SectionScanWorker(QThread):
         super().__init__(parent)
         self._backend = backend
         self._section = section
+        self._generation = generation
         self._app_bundle_id = app_bundle_id
         self._root_path = root_path
         self._date_filter = date_filter
@@ -103,14 +105,14 @@ class SectionScanWorker(QThread):
                 section=self._section,
                 app_bundle_id=self._app_bundle_id,
                 root_path=self._root_path,
-                progress_cb=lambda msg: self.status_updated.emit(msg),
-                batch_cb=lambda batch: self.files_batch.emit(self._section, batch),
+                progress_cb=lambda msg: self.status_updated.emit(self._generation, msg),
+                batch_cb=lambda batch: self.files_batch.emit(self._generation, self._section, batch),
                 cancel_check=self._cancel_event.is_set,
                 date_filter=self._date_filter,
             )
-            self.files_loaded.emit(self._section, files)
+            self.files_loaded.emit(self._generation, self._section, files)
         except Exception as exc:
-            self.failed.emit(str(exc))
+            self.failed.emit(self._generation, str(exc))
 
 
 class TransferWorker(QThread):

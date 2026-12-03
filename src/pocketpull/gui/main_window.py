@@ -11,7 +11,7 @@ import sys
 import tempfile
 from typing import Optional
 
-from PySide6.QtCore import Qt, QUrl
+from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices, QGuiApplication, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -501,12 +501,19 @@ class MainWindow(QMainWindow):
         self._scan_worker: Optional[DeviceScanWorker] = None
         self._connect_worker: Optional[ConnectWorker] = None
         self._section_worker: Optional[SectionScanWorker] = None
+        self._retiring_section_workers: list[SectionScanWorker] = []
+        self._scan_generation = 0
         self._transfer_worker: Optional[TransferWorker] = None
         self._active_thumb_workers: list[ThumbnailWorker] = []
         self._preview_media_worker: Optional[PreviewMediaWorker] = None
         self._media_player = None
         self._audio_output = None
         self._current_media_path: Optional[Path] = None
+
+        self._year_debounce_timer = QTimer(self)
+        self._year_debounce_timer.setSingleShot(True)
+        self._year_debounce_timer.setInterval(250)
+        self._year_debounce_timer.timeout.connect(self._apply_custom_year_change)
 
         self._build_ui()
 
@@ -848,15 +855,22 @@ class MainWindow(QMainWindow):
         self._table.currentCellChanged.connect(self._on_current_row_changed)
 
         hdr = self._table.horizontalHeader()
+        # Use fixed/interactive column widths (NEVER ResizeToContents on large tables —
+        # ResizeToContents triggers O(N^2) font-metric layout passes and freezes Qt at 2k+ rows!)
         hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
         self._table.setColumnWidth(0, 38)
         hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
         self._table.setColumnWidth(1, 210)
-        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(6, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
+        self._table.setColumnWidth(2, 74)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
+        self._table.setColumnWidth(3, 138)
+        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Interactive)
+        self._table.setColumnWidth(4, 115)
+        hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.Interactive)
+        self._table.setColumnWidth(5, 88)
+        hdr.setSectionResizeMode(6, QHeaderView.ResizeMode.Interactive)
+        self._table.setColumnWidth(6, 132)
         hdr.setSectionResizeMode(7, QHeaderView.ResizeMode.Stretch)
 
         self._browser_splitter.addWidget(self._table)
@@ -1323,6 +1337,11 @@ class MainWindow(QMainWindow):
             return
         if not (text.strip().isdigit() and len(text.strip()) == 4):
             return
+        self._year_debounce_timer.start()
+
+    def _apply_custom_year_change(self) -> None:
+        if self._date_filter_combo.currentData() != DateFilterPreset.CUSTOM_YEAR:
+            return
         dev = self._active_backend.current_device()
         if dev is not None and dev.backend_kind == "windows_wpd":
             self._load_current_section()
@@ -1338,12 +1357,26 @@ class MainWindow(QMainWindow):
             self._section_worker.request_cancel()
             self._scan_status_label.setText("Stopping scan (keeping loaded files)...")
 
+    def _retire_section_worker(self, worker: SectionScanWorker) -> None:
+        if worker in self._retiring_section_workers:
+            self._retiring_section_workers.remove(worker)
+        if self._section_worker is worker:
+            self._section_worker = None
+        worker.deleteLater()
+
     def _load_current_section(self) -> None:
         if self._active_backend.current_device() is None:
             return
-        if self._section_worker and self._section_worker.isRunning():
-            self._section_worker.request_cancel()
-            self._section_worker.wait(1500)
+
+        # Never block the GUI thread waiting on a prior scan — cancel it and advance generation!
+        if self._section_worker is not None and self._section_worker.isRunning():
+            old_worker = self._section_worker
+            old_worker.request_cancel()
+            if old_worker not in self._retiring_section_workers:
+                self._retiring_section_workers.append(old_worker)
+
+        self._scan_generation += 1
+        gen = self._scan_generation
 
         app_id = self._app_filter.currentData() if self._current_section == FileSection.APP_DOCUMENTS else None
         if self._current_section == FileSection.ALL_USB_FILES:
@@ -1354,6 +1387,7 @@ class MainWindow(QMainWindow):
             root_path = None
 
         self._section_files = []
+        self._visible_files = []
         self._streamed_any_batch = False
         self._populate_table([])
         self._section_stats_badge.setText("Scanning...")
@@ -1363,20 +1397,30 @@ class MainWindow(QMainWindow):
         self._scan_status_label.setVisible(True)
         self._stop_scan_btn.setVisible(True)
         self._unlock_usb_btn.setVisible(False)
+        # Keep sorting off while batches stream in; re-enable once in _on_section_loaded
+        self._table.setSortingEnabled(False)
 
-        self._section_worker = SectionScanWorker(
+        worker = SectionScanWorker(
             self._active_backend,
             self._current_section,
+            generation=gen,
             app_bundle_id=app_id,
             root_path=root_path,
             date_filter=self._active_date_filter(),
             parent=self,
         )
-        self._section_worker.status_updated.connect(self._scan_status_label.setText)
-        self._section_worker.files_batch.connect(self._on_section_batch)
-        self._section_worker.files_loaded.connect(self._on_section_loaded)
-        self._section_worker.failed.connect(self._on_section_error)
-        self._section_worker.start()
+        worker.status_updated.connect(self._on_scan_status_updated)
+        worker.files_batch.connect(self._on_section_batch)
+        worker.files_loaded.connect(self._on_section_loaded)
+        worker.failed.connect(self._on_section_error)
+        worker.finished.connect(lambda w=worker: self._retire_section_worker(w))
+        self._section_worker = worker
+        worker.start()
+
+    def _on_scan_status_updated(self, gen: int, text: str) -> None:
+        if gen != self._scan_generation:
+            return
+        self._scan_status_label.setText(text)
 
     def _update_section_stats_badge(self) -> None:
         vis_size = sum(f.size for f in self._visible_files)
@@ -1384,15 +1428,17 @@ class MainWindow(QMainWindow):
             f"{len(self._visible_files)} items · {format_bytes(vis_size)}"
         )
 
-    def _on_section_batch(self, section: FileSection, batch: list[RemoteFile]) -> None:
-        if section != self._current_section or not batch:
+    def _on_section_batch(self, gen: int, section: FileSection, batch: list[RemoteFile]) -> None:
+        if gen != self._scan_generation or section != self._current_section or not batch:
             return
         self._streamed_any_batch = True
         self._section_files.extend(batch)
         self._append_rows_matching_filter(batch)
         self._update_section_stats_badge()
 
-    def _on_section_loaded(self, section: FileSection, files: list[RemoteFile]) -> None:
+    def _on_section_loaded(self, gen: int, section: FileSection, files: list[RemoteFile]) -> None:
+        if gen != self._scan_generation:
+            return
         self._refresh_section_btn.setEnabled(True)
         self._scan_status_label.setVisible(False)
         self._stop_scan_btn.setVisible(False)
@@ -1402,11 +1448,15 @@ class MainWindow(QMainWindow):
         if not self._streamed_any_batch:
             self._apply_filters()
         else:
+            self._table.setSortingEnabled(True)
             self._update_section_stats_badge()
 
-    def _on_section_error(self, message: str) -> None:
+    def _on_section_error(self, gen: int, message: str) -> None:
+        if gen != self._scan_generation:
+            return
         self._refresh_section_btn.setEnabled(True)
         self._stop_scan_btn.setVisible(False)
+        self._table.setSortingEnabled(True)
         self._scan_status_label.setText(f"Error: {message}")
         self._scan_status_label.setVisible(True)
         self._unlock_usb_btn.setVisible("usbmuxd" in message.lower() or "apple devices" in message.lower())
@@ -1449,14 +1499,14 @@ class MainWindow(QMainWindow):
         was_empty = self._table.rowCount() == 0
         self._visible_files.extend(matched)
         self._updating_table = True
+        self._table.blockSignals(True)
         self._table.setUpdatesEnabled(False)
-        self._table.setSortingEnabled(False)
         start_row = self._table.rowCount()
         self._table.setRowCount(start_row + len(matched))
         for offset, rf in enumerate(matched):
             self._fill_table_row(start_row + offset, rf)
-        self._table.setSortingEnabled(True)
         self._table.setUpdatesEnabled(True)
+        self._table.blockSignals(False)
         self._updating_table = False
         if was_empty and self._table.rowCount() > 0:
             self._table.selectRow(0)
@@ -1494,6 +1544,7 @@ class MainWindow(QMainWindow):
 
     def _populate_table(self, files: list[RemoteFile]) -> None:
         self._updating_table = True
+        self._table.blockSignals(True)
         self._table.setUpdatesEnabled(False)
         self._table.setSortingEnabled(False)
         self._table.setRowCount(len(files))
@@ -1503,6 +1554,7 @@ class MainWindow(QMainWindow):
 
         self._table.setSortingEnabled(True)
         self._table.setUpdatesEnabled(True)
+        self._table.blockSignals(False)
         self._updating_table = False
         self._update_selection_summary()
         if files:
@@ -1823,6 +1875,8 @@ class MainWindow(QMainWindow):
 
     def _select_all_visible(self) -> None:
         self._updating_table = True
+        self._table.blockSignals(True)
+        self._table.setUpdatesEnabled(False)
         for row in range(self._table.rowCount()):
             chk = self._table.item(row, 0)
             if chk is None:
@@ -1831,11 +1885,15 @@ class MainWindow(QMainWindow):
             if isinstance(rf, RemoteFile):
                 self._selected_files[file_key(rf)] = rf
                 chk.setCheckState(Qt.CheckState.Checked)
+        self._table.setUpdatesEnabled(True)
+        self._table.blockSignals(False)
         self._updating_table = False
         self._update_selection_summary()
 
     def _deselect_all_visible(self) -> None:
         self._updating_table = True
+        self._table.blockSignals(True)
+        self._table.setUpdatesEnabled(False)
         for row in range(self._table.rowCount()):
             chk = self._table.item(row, 0)
             if chk is None:
@@ -1844,16 +1902,22 @@ class MainWindow(QMainWindow):
             if isinstance(rf, RemoteFile):
                 self._selected_files.pop(file_key(rf), None)
                 chk.setCheckState(Qt.CheckState.Unchecked)
+        self._table.setUpdatesEnabled(True)
+        self._table.blockSignals(False)
         self._updating_table = False
         self._update_selection_summary()
 
     def _clear_all_selected(self) -> None:
         self._selected_files.clear()
         self._updating_table = True
+        self._table.blockSignals(True)
+        self._table.setUpdatesEnabled(False)
         for row in range(self._table.rowCount()):
             chk = self._table.item(row, 0)
             if chk is not None:
                 chk.setCheckState(Qt.CheckState.Unchecked)
+        self._table.setUpdatesEnabled(True)
+        self._table.blockSignals(False)
         self._updating_table = False
         self._update_selection_summary()
 
@@ -2085,10 +2149,13 @@ class MainWindow(QMainWindow):
             self._scan_worker,
             self._connect_worker,
             self._section_worker,
+            *list(self._retiring_section_workers),
             self._preview_media_worker,
             *list(self._active_thumb_workers),
         ):
             if worker and worker.isRunning():
+                if hasattr(worker, "request_cancel"):
+                    worker.request_cancel()
                 worker.wait(2000)
         self._ios_backend.close()
         if self._demo_backend is not None:
