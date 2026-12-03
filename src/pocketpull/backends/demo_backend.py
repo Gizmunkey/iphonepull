@@ -274,11 +274,16 @@ class DemoDeviceBackend(DeviceBackend):
         src.unlink()
 
     def get_thumbnail(self, remote_file: RemoteFile, max_size: int = 360) -> Optional[bytes]:
-        if remote_file.media_kind != "Photo":
-            return None
-        src = self._resolve_local_backing(remote_file)
-        if not src.exists():
-            return None
-        from pocketpull.core.thumbnails import render_thumbnail_bytes
+        if remote_file.media_kind == "Photo":
+            src = self._resolve_local_backing(remote_file)
+            if not src.exists():
+                return None
+            from pocketpull.core.thumbnails import render_thumbnail_bytes
 
-        return render_thumbnail_bytes(src.read_bytes(), max_size=max_size)
+            return render_thumbnail_bytes(src.read_bytes(), max_size=max_size)
+        if remote_file.media_kind == "Video":
+            from pocketpull.core.thumbnails import generate_demo_image_bytes, render_thumbnail_bytes
+
+            raw = generate_demo_image_bytes(f"Video · {remote_file.name}", (99, 102, 241), fmt="PNG")
+            return render_thumbnail_bytes(raw, max_size=max_size)
+        return None

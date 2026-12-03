@@ -71,11 +71,15 @@ def test_gui_demo_mode_grid_chips_modes_and_theme() -> None:
         assert len(win._visible_files) >= 2
         assert all(f.name.upper().endswith(".PNG") for f in win._visible_files)
 
-        # Filter by Videos chip and confirm Play Video button appears in Inspector
+        # Filter by Videos chip and confirm Play Video button AND video thumbnail render in Inspector
         win._select_chip("video")
         assert len(win._visible_files) >= 1
         assert win._media_controls_frame.isVisible()
         assert "Play Video" in win._play_media_btn.text()
+        assert _pump_events(
+            app,
+            lambda: not win._preview_image_label.pixmap().isNull(),
+        ), "Expected video thumbnail pixmap to render in Inspector"
 
         # Reset chip to All and toggle Light/Dark theme cleanly
         win._select_chip("all")
@@ -168,7 +172,7 @@ def test_gui_large_custom_year_streaming_and_large_media_chip() -> None:
                 RemoteFile(
                     remote_path=f"/Internal Storage/202406_a/IMG_{b_idx:02d}{i:03d}.MOV",
                     name=f"IMG_{b_idx:02d}{i:03d}.MOV",
-                    size=(LARGE_MEDIA_BYTES + 1024) if (b_idx == 9 and i < 5) else 1_500_000,
+                    size=(LARGE_MEDIA_BYTES + (i + 1) * 10_000_000) if (b_idx == 9 and i < 5) else 1_500_000,
                     modified_at=batch_dt,
                     section=FileSection.PHOTOS_VIDEOS,
                     relative_path=f"202406_a/IMG_{b_idx:02d}{i:03d}.MOV",
@@ -189,13 +193,17 @@ def test_gui_large_custom_year_streaming_and_large_media_chip() -> None:
         assert win._table.item(0, 6).text().startswith("2024-11-20")
         assert elapsed < 6.0, f"5,000-row Custom Year streaming took too long: {elapsed:.2f}s"
 
-        # Verify Large Media >= 25 MB chip filters cleanly to the 5 large videos
+        # Verify Large Media >= 25 MB chip filters to the 5 large videos AND auto-sorts largest -> smallest
         win._select_chip("large")
         assert len(win._visible_files) == 5
-        assert all(f.size >= LARGE_MEDIA_BYTES for f in win._visible_files)
+        assert win._sort_combo.currentData() == "largest"
+        sizes = [f.size for f in win._visible_files]
+        assert sizes == sorted(sizes, reverse=True)
+        assert all(s >= LARGE_MEDIA_BYTES for s in sizes)
 
-        # Verify Last 30 Days excludes all 2024/2021 files
+        # Switching back to All restores prior sort (newest)
         win._select_chip("all")
+        assert win._sort_combo.currentData() == "newest"
         idx_30 = win._date_filter_combo.findData(DateFilterPreset.LAST_30_DAYS.value)
         win._date_filter_combo.setCurrentIndex(idx_30)
         app.processEvents()

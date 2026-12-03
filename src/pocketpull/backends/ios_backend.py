@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import posixpath
 import threading
 from datetime import datetime
@@ -515,15 +516,87 @@ class IOSDeviceBackend(DeviceBackend):
         await self._afc.rm_single(remote_file.remote_path, force=False)
 
     def get_thumbnail(self, remote_file: RemoteFile, max_size: int = 360) -> Optional[bytes]:
-        if remote_file.media_kind != "Photo" or remote_file.size <= 0 or remote_file.size > 25 * 1024 * 1024:
+        if remote_file.size <= 0:
             return None
         if self._lockdown is None or self._afc is None:
             return None
-        try:
-            raw = self._runner.run(self._read_file_bytes_async(remote_file), timeout=15.0)
-            from pocketpull.core.thumbnails import render_thumbnail_bytes
 
-            return render_thumbnail_bytes(raw, max_size=max_size)
+        if remote_file.media_kind == "Photo":
+            if remote_file.size > 25 * 1024 * 1024:
+                return None
+            try:
+                raw = self._runner.run(self._read_file_bytes_async(remote_file), timeout=15.0)
+                from pocketpull.core.thumbnails import render_thumbnail_bytes
+
+                return render_thumbnail_bytes(raw, max_size=max_size)
+            except Exception:
+                return None
+
+        if remote_file.media_kind == "Video":
+            return self._get_video_thumbnail(remote_file, max_size=max_size)
+
+        return None
+
+    def _get_video_thumbnail(self, remote_file: RemoteFile, max_size: int = 360) -> Optional[bytes]:
+        """Extract first keyframe of an iOS video over AFC using seekable reads (no full download)."""
+        from pocketpull.core.thumbnails import render_video_thumbnail_from_fileobj
+
+        runner = self._runner
+
+        class _AfcSeekableReader:
+            def __init__(self, afc_client: Any, handle: int, size: int) -> None:
+                self._afc_client = afc_client
+                self._handle = handle
+                self._size = size
+                self._pos = 0
+
+            def read(self, n: int = -1) -> bytes:
+                if n is None or n < 0:
+                    n = self._size - self._pos
+                n = min(n, max(0, self._size - self._pos))
+                if n <= 0:
+                    return b""
+                data = runner.run(self._afc_client.fread(self._handle, n), timeout=10.0)
+                self._pos += len(data)
+                return data
+
+            def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
+                if whence == os.SEEK_SET:
+                    new_pos = offset
+                elif whence == os.SEEK_CUR:
+                    new_pos = self._pos + offset
+                elif whence == os.SEEK_END:
+                    new_pos = self._size + offset
+                else:
+                    raise ValueError(f"Unsupported whence: {whence}")
+                new_pos = max(0, min(self._size, new_pos))
+                if new_pos != self._pos:
+                    runner.run(
+                        self._afc_client.fseek(self._handle, new_pos, os.SEEK_SET),
+                        timeout=10.0,
+                    )
+                    self._pos = new_pos
+                return self._pos
+
+            def tell(self) -> int:
+                return self._pos
+
+            def seekable(self) -> bool:
+                return True
+
+        # Only use persistent self._afc for standard media paths (HouseArrest needs its own session)
+        if remote_file.app_bundle_id:
+            return None
+        try:
+            handle = runner.run(self._afc.fopen(remote_file.remote_path, "r"), timeout=10.0)
+            try:
+                reader = _AfcSeekableReader(self._afc, handle, remote_file.size)
+                return render_video_thumbnail_from_fileobj(reader, max_size=max_size)
+            finally:
+                try:
+                    runner.run(self._afc.fclose(handle), timeout=10.0)
+                except Exception:
+                    pass
         except Exception:
             return None
 

@@ -494,6 +494,7 @@ class MainWindow(QMainWindow):
         self._light_mode = False
         self._view_mode = "grid"  # "grid" | "list"
         self._active_chip = "all"  # "all" | "screenshot" | "downloaded" | "video" | "large"
+        self._pre_large_sort: Optional[str] = None
         self._transfer_mode = "copy"  # "copy" | "move" | "delete"
 
         self._devices: list[DeviceInfo] = []
@@ -1496,8 +1497,26 @@ class MainWindow(QMainWindow):
             btn.style().polish(btn)
 
     def _select_chip(self, chip_id: str) -> None:
+        prev_chip = self._active_chip
         self._active_chip = chip_id
         self._update_chip_styles()
+
+        # Auto-sort Largest First when viewing Large Media >= 25 MB, and restore prior sort when leaving
+        if chip_id == "large" and prev_chip != "large":
+            self._pre_large_sort = str(self._sort_combo.currentData() or "newest")
+            idx_lg = self._sort_combo.findData("largest")
+            if idx_lg >= 0:
+                self._sort_combo.blockSignals(True)
+                self._sort_combo.setCurrentIndex(idx_lg)
+                self._sort_combo.blockSignals(False)
+        elif prev_chip == "large" and chip_id != "large" and self._pre_large_sort:
+            idx_prev = self._sort_combo.findData(self._pre_large_sort)
+            if idx_prev >= 0:
+                self._sort_combo.blockSignals(True)
+                self._sort_combo.setCurrentIndex(idx_prev)
+                self._sort_combo.blockSignals(False)
+            self._pre_large_sort = None
+
         self._apply_filters()
 
     def _update_chip_styles(self) -> None:
@@ -1934,7 +1953,7 @@ class MainWindow(QMainWindow):
             self._render_preview_bytes(rf, self._thumb_cache[key])
             return
 
-        can_thumb = rf.media_kind == "Photo" or (rf.media_kind == "Video" and rf.object_id is not None)
+        can_thumb = rf.media_kind in {"Photo", "Video"}
         if not can_thumb:
             self._render_preview_bytes(rf, None)
             return

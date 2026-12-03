@@ -408,7 +408,7 @@ class PhotoGridView(QListView):
                 rf = self._grid_model.file_at(row)
                 if rf is None:
                     continue
-                if rf.media_kind == "Photo" or (rf.media_kind == "Video" and rf.object_id is not None):
+                if rf.media_kind in {"Photo", "Video"}:
                     if not self._grid_model.has_pixmap(make_file_key(rf)):
                         needed.append(rf)
 

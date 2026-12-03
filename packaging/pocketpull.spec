@@ -32,6 +32,7 @@ hiddenimports = [
     "pocketpull.core.usbmux_setup",
     "pocketpull.gui.gallery_view",
     "pillow_heif",
+    "av",
     "PIL._tkinter_finder",
     "PySide6.QtMultimedia",
     "PySide6.QtMultimediaWidgets",
