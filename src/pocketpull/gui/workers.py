@@ -1,0 +1,160 @@
+"""Background QThread workers for non-blocking USB device & file operations."""
+
+from __future__ import annotations
+
+import threading
+from typing import Optional
+
+from PySide6.QtCore import QThread, Signal
+
+from pocketpull.backends.base import DeviceBackend
+from pocketpull.core.models import (
+    AppContainer,
+    DeviceInfo,
+    FileSection,
+    RemoteFile,
+    TransferItemResult,
+    TransferOptions,
+    TransferSummary,
+)
+from pocketpull.core.transfer import TransferCallbacks, TransferEngine
+
+
+class DeviceScanWorker(QThread):
+    """Discovers connected devices without blocking the GUI."""
+
+    devices_found = Signal(list)
+    failed = Signal(str)
+
+    def __init__(self, backend: DeviceBackend, parent=None) -> None:
+        super().__init__(parent)
+        self._backend = backend
+
+    def run(self) -> None:
+        try:
+            devices = self._backend.list_devices()
+            self.devices_found.emit(devices)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class ConnectWorker(QThread):
+    """Connects to a chosen device and loads file-sharing app metadata."""
+
+    connected = Signal(object, list)  # DeviceInfo, list[AppContainer]
+    failed = Signal(str)
+
+    def __init__(self, backend: DeviceBackend, udid: str, parent=None) -> None:
+        super().__init__(parent)
+        self._backend = backend
+        self._udid = udid
+
+    def run(self) -> None:
+        try:
+            info = self._backend.connect(self._udid)
+            try:
+                apps = self._backend.list_file_sharing_apps()
+            except Exception:
+                apps = []
+            self.connected.emit(info, apps)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class SectionScanWorker(QThread):
+    """Scans a file section on the connected iPhone."""
+
+    status_updated = Signal(str)
+    files_loaded = Signal(object, list)  # FileSection, list[RemoteFile]
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        backend: DeviceBackend,
+        section: FileSection,
+        app_bundle_id: Optional[str] = None,
+        root_path: Optional[str] = None,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self._backend = backend
+        self._section = section
+        self._app_bundle_id = app_bundle_id
+        self._root_path = root_path
+
+    def run(self) -> None:
+        try:
+            files = self._backend.list_section_files(
+                section=self._section,
+                app_bundle_id=self._app_bundle_id,
+                root_path=self._root_path,
+                progress_cb=lambda msg: self.status_updated.emit(msg),
+            )
+            self.files_loaded.emit(self._section, files)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class TransferWorker(QThread):
+    """Runs the Pull -> Verify -> (Optional Delete) engine in a worker thread."""
+
+    file_started = Signal(int, int, object)  # index, total, RemoteFile
+    file_progress = Signal(object, int, int)  # RemoteFile, written, expected
+    file_done = Signal(int, int, object)  # index, total, TransferItemResult
+    log_message = Signal(str)
+    completed = Signal(object)  # TransferSummary
+
+    def __init__(
+        self,
+        backend: DeviceBackend,
+        files: list[RemoteFile],
+        options: TransferOptions,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self._backend = backend
+        self._files = files
+        self._options = options
+        self._cancel_event = threading.Event()
+
+    def request_cancel(self) -> None:
+        self._cancel_event.set()
+
+    def run(self) -> None:
+        engine = TransferEngine(self._backend)
+        callbacks = TransferCallbacks(
+            on_file_start=lambda idx, total, rf: self.file_started.emit(idx, total, rf),
+            on_file_progress=lambda rf, written, expected: self.file_progress.emit(rf, written, expected),
+            on_file_done=lambda idx, total, res: self.file_done.emit(idx, total, res),
+            on_log=lambda msg: self.log_message.emit(msg),
+            is_cancelled=self._cancel_event.is_set,
+        )
+        summary = engine.run(self._files, self._options, callbacks=callbacks)
+        self.completed.emit(summary)
+
+
+class ThumbnailWorker(QThread):
+    """Fetches and decodes a thumbnail preview off the main UI thread."""
+
+    thumbnail_ready = Signal(object, object)  # file_key tuple, Optional[bytes]
+
+    def __init__(
+        self,
+        backend: DeviceBackend,
+        file_key: tuple[str, str],
+        remote_file: RemoteFile,
+        max_size: int = 320,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self._backend = backend
+        self._file_key = file_key
+        self._remote_file = remote_file
+        self._max_size = max_size
+
+    def run(self) -> None:
+        try:
+            data = self._backend.get_thumbnail(self._remote_file, max_size=self._max_size)
+        except Exception:
+            data = None
+        self.thumbnail_ready.emit(self._file_key, data)
