@@ -1,20 +1,22 @@
-"""GUI application entry point for PocketPull."""
+"""GUI application entry point for iPhone Pull."""
 
 from __future__ import annotations
 
 import argparse
 import sys
 
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication
 
 from pocketpull import __app_name__, __version__
+from pocketpull.core.resources import get_asset_path
 from pocketpull.gui.main_window import MainWindow
-from pocketpull.gui.theme import DARK_STYLESHEET
+from pocketpull.gui.theme import LINEAR_DARK_STYLESHEET
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        prog="pocketpull",
+        prog="iphone-pull",
         description=f"{__app_name__} v{__version__} — Open-source iPhone file extractor & cleaner",
     )
     parser.add_argument(
@@ -27,7 +29,11 @@ def main(argv: list[str] | None = None) -> int:
     app = QApplication(sys.argv)
     app.setApplicationName(__app_name__)
     app.setApplicationVersion(__version__)
-    app.setStyleSheet(DARK_STYLESHEET)
+    app.setStyleSheet(LINEAR_DARK_STYLESHEET)
+
+    icon_path = get_asset_path("iphonepull.ico") or get_asset_path("iphonepull.png")
+    if icon_path is not None:
+        app.setWindowIcon(QIcon(str(icon_path)))
 
     window = MainWindow(start_demo=args.demo)
     window.show()

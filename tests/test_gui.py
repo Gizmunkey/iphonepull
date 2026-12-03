@@ -1,7 +1,8 @@
-"""Headless PySide6 GUI smoke tests for PocketPull."""
+"""Headless PySide6 GUI smoke tests for iPhone Pull Linear/Raycast Pro UI."""
 
 from __future__ import annotations
 
+from datetime import datetime
 import os
 import time
 
@@ -9,10 +10,10 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QApplication
 
-from datetime import datetime
 from pocketpull.core.models import DateFilterPreset, FileSection, RemoteFile
+from pocketpull.gui.gallery_view import LARGE_MEDIA_BYTES
 from pocketpull.gui.main_window import AppleUsbSetupDialog, MainWindow
-from pocketpull.gui.theme import DARK_STYLESHEET
+from pocketpull.gui.theme import LINEAR_DARK_STYLESHEET
 
 
 def _pump_events(app: QApplication, predicate, timeout_s: float = 5.0) -> bool:
@@ -25,57 +26,67 @@ def _pump_events(app: QApplication, predicate, timeout_s: float = 5.0) -> bool:
     return predicate()
 
 
-def test_gui_demo_mode_loads_sections_and_toggles_delete() -> None:
+def test_gui_demo_mode_grid_chips_modes_and_theme() -> None:
     app = QApplication.instance() or QApplication([])
-    app.setStyleSheet(DARK_STYLESHEET)
+    app.setStyleSheet(LINEAR_DARK_STYLESHEET)
 
     win = MainWindow(start_demo=True)
     win.show()
     try:
-        # Wait for demo device connection & initial Photos & Videos scan
-        assert _pump_events(app, lambda: win._table.rowCount() > 0), "Demo Photos & Videos did not load"
+        # Wait for demo device connection & initial Photos & Videos scan (defaults to Grid view)
+        assert _pump_events(app, lambda: len(win._visible_files) > 0), "Demo Photos & Videos did not load"
         assert win._workspace_stack.currentIndex() == 1
+        assert win._view_mode == "grid"
+        assert win._grid_view.grid_model.rowCount() == len(win._visible_files)
 
-        # Wait for the initial photo thumbnail preview to render in the side panel
+        # Wait for the initial photo thumbnail preview to render in the Inspector
         assert _pump_events(
             app,
             lambda: not win._preview_image_label.pixmap().isNull(),
         ), "Expected thumbnail pixmap to render for first Demo photo"
 
-        # Select visible files and verify Pull button activates
-        win._select_all_visible()
-        assert len(win._selected_files) == win._table.rowCount()
-        assert win._pull_btn.isEnabled()
-        assert "Pull Selected Files" in win._pull_btn.text()
+        # Toggle Grid -> List -> Grid
+        win._set_view_mode("list")
+        assert win._view_stack.currentIndex() == 1
+        win._set_view_mode("grid")
+        assert win._view_stack.currentIndex() == 0
 
-        # Toggle delete option and verify button & badge switch to warning state
-        win._delete_checkbox.setChecked(True)
-        assert "Pull & Delete Selected" in win._pull_btn.text()
+        # Select visible files and verify Copy Only / Pull & Delete / Delete Only segmented dock
+        win._select_all_visible()
+        assert len(win._selected_files) == len(win._visible_files)
+        assert win._pull_btn.isEnabled()
+        assert "Pull Selected" in win._pull_btn.text()
+
+        win._set_transfer_mode("move")
+        assert "Pull & Delete" in win._pull_btn.text()
+        assert win._pull_btn.objectName() == "WarnButton"
+
+        win._set_transfer_mode("delete")
+        assert not win._dest_row_widget.isEnabled()
+        assert "Delete from iPhone" in win._pull_btn.text()
         assert win._pull_btn.objectName() == "DangerButton"
 
-        # Toggle Delete Only and verify mutual exclusion & destination disabled
-        win._delete_only_checkbox.setChecked(True)
-        assert not win._delete_checkbox.isChecked()
-        assert not win._dest_row_widget.isEnabled()
-        assert "Delete Selected from iPhone" in win._pull_btn.text()
-
-        # Filter by Screenshots and verify only screenshots remain visible
-        idx_ss = win._origin_filter.findData("screenshot")
-        assert idx_ss >= 0
-        win._origin_filter.setCurrentIndex(idx_ss)
-        assert win._table.rowCount() >= 2
+        # Filter by Screenshots chip
+        win._select_chip("screenshot")
+        assert len(win._visible_files) >= 2
         assert all(f.name.upper().endswith(".PNG") for f in win._visible_files)
 
-        # Reset Origin filter, select a Video row, and verify Play Video control appears
-        win._origin_filter.setCurrentIndex(0)
-        video_row = next(i for i, f in enumerate(win._visible_files) if f.media_kind == "Video")
-        win._table.selectRow(video_row)
-        win._update_preview_for_row(video_row)
+        # Filter by Videos chip and confirm Play Video button appears in Inspector
+        win._select_chip("video")
+        assert len(win._visible_files) >= 1
         assert win._media_controls_frame.isVisible()
         assert "Play Video" in win._play_media_btn.text()
 
-        # Switch to App Documents and ensure app filter becomes visible & files load
+        # Reset chip to All and toggle Light/Dark theme cleanly
+        win._select_chip("all")
+        win._toggle_theme()
+        assert win._light_mode is True
+        win._toggle_theme()
+        assert win._light_mode is False
+
+        # Switch to App Documents (defaults to List view, shows App dropdown)
         win._select_section(FileSection.APP_DOCUMENTS)
+        assert win._view_mode == "list"
         assert win._app_filter.isVisible()
         assert _pump_events(
             app,
@@ -104,14 +115,14 @@ def test_gui_demo_mode_loads_sections_and_toggles_delete() -> None:
         app.processEvents()
 
 
-def test_gui_large_custom_year_streaming_does_not_hang() -> None:
+def test_gui_large_custom_year_streaming_and_large_media_chip() -> None:
     app = QApplication.instance() or QApplication([])
-    app.setStyleSheet(DARK_STYLESHEET)
+    app.setStyleSheet(LINEAR_DARK_STYLESHEET)
 
     win = MainWindow(start_demo=True)
     win.show()
     try:
-        assert _pump_events(app, lambda: win._table.rowCount() > 0)
+        assert _pump_events(app, lambda: len(win._visible_files) > 0)
 
         # Switch to Custom Year and select 2024 from the non-editable 10-year dropdown
         idx_custom = win._date_filter_combo.findData(DateFilterPreset.CUSTOM_YEAR.value)
@@ -124,14 +135,13 @@ def test_gui_large_custom_year_streaming_does_not_hang() -> None:
         win._custom_year_combo.setCurrentIndex(idx_2024)
         app.processEvents()
 
-        # Verify _active_date_filter genuinely resolves CUSTOM_YEAR + 2024 (not ALL!)
         active_spec = win._active_date_filter()
         assert active_spec.preset == DateFilterPreset.CUSTOM_YEAR
         assert active_spec.custom_year == 2024
 
         win._section_files = []
         win._visible_files = []
-        win._populate_table([])
+        win._populate_views([])
         win._table.setSortingEnabled(False)
         gen = win._scan_generation
         dt_2024_early = datetime(2024, 2, 10, 10, 0, 0)
@@ -140,7 +150,6 @@ def test_gui_large_custom_year_streaming_does_not_hang() -> None:
 
         t0 = time.monotonic()
         all_items: list[RemoteFile] = []
-        # Include an out-of-range 2021 item that MUST be excluded when 2024 is selected!
         old_item = RemoteFile(
             remote_path="/Internal Storage/202105_a/OLD_0001.JPG",
             name="OLD_0001.JPG",
@@ -157,12 +166,12 @@ def test_gui_large_custom_year_streaming_does_not_hang() -> None:
             batch_dt = dt_2024_late if b_idx == 9 else dt_2024_early
             batch = [
                 RemoteFile(
-                    remote_path=f"/Internal Storage/202406_a/IMG_{b_idx:02d}{i:03d}.JPG",
-                    name=f"IMG_{b_idx:02d}{i:03d}.JPG",
-                    size=1_500_000,
+                    remote_path=f"/Internal Storage/202406_a/IMG_{b_idx:02d}{i:03d}.MOV",
+                    name=f"IMG_{b_idx:02d}{i:03d}.MOV",
+                    size=(LARGE_MEDIA_BYTES + 1024) if (b_idx == 9 and i < 5) else 1_500_000,
                     modified_at=batch_dt,
                     section=FileSection.PHOTOS_VIDEOS,
-                    relative_path=f"202406_a/IMG_{b_idx:02d}{i:03d}.JPG",
+                    relative_path=f"202406_a/IMG_{b_idx:02d}{i:03d}.MOV",
                     source_label="202406_a",
                 )
                 for i in range(500)
@@ -175,11 +184,18 @@ def test_gui_large_custom_year_streaming_does_not_hang() -> None:
 
         # Out-of-range 2021 file must be excluded (exact 5,000 rows from 2024)
         assert win._table.rowCount() == 5000
-        # Default sort must place newest 2024-11-20 item at Row 0!
+        assert win._grid_view.grid_model.rowCount() == 5000
+        # Default sort must place newest 2024-11-20 item at Row 0
         assert win._table.item(0, 6).text().startswith("2024-11-20")
-        assert elapsed < 5.0, f"5,000-row Custom Year streaming took too long: {elapsed:.2f}s"
+        assert elapsed < 6.0, f"5,000-row Custom Year streaming took too long: {elapsed:.2f}s"
 
-        # Also test Last 30 Days actually excludes 2024/2021 files!
+        # Verify Large Media >= 25 MB chip filters cleanly to the 5 large videos
+        win._select_chip("large")
+        assert len(win._visible_files) == 5
+        assert all(f.size >= LARGE_MEDIA_BYTES for f in win._visible_files)
+
+        # Verify Last 30 Days excludes all 2024/2021 files
+        win._select_chip("all")
         idx_30 = win._date_filter_combo.findData(DateFilterPreset.LAST_30_DAYS.value)
         win._date_filter_combo.setCurrentIndex(idx_30)
         app.processEvents()

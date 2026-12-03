@@ -16,17 +16,19 @@ No subscriptions, no paywalls, no file-count limits.
 - **All USB Files** (Full AFC directory browser)
 - **Cross-Section Batch Queue:** Select files across multiple sections and pull or delete them all in one run.
 
-### Fast Browsing, Previews & Smart Cleanup Filters
-- **Built-In Photo, Video & Audio Preview Panel:**
+### Fast Browsing, Visual Photo Grid & Smart Cleanup Filters
+- **Modern Linear/Raycast-Inspired UI (Dark + Light Mode):**
+  - Switchable **Virtualized Photo Grid** (with lazy viewport thumbnail loading so 5,000+ photos scroll smoothly) and **Compact List View**.
+  - Keyboard shortcuts: `Space` (play/pause focused video or toggle selection), `Ctrl+A` (select visible), `Esc` (stop playback or clear selection).
+- **Built-In Photo, Video & Audio Preview Inspector:**
   - Crisp thumbnail previews for `.HEIC`, `.HEIF`, `.JPG`, `.PNG`, `.WebP`, and native Windows WPD thumbnails.
-  - **▶ Play Video / ▶ Play Audio** right inside the Preview panel (with Play/Pause, seek bar, elapsed time, Stop, and **↗ External** system player fallback) so you can inspect clips before deleting.
-- **Smart Origin Classifier & Filter:** Automatically identifies:
+  - **▶ Play Video / ▶ Play Audio** right inside the Inspector panel (with Play/Pause, seek bar, elapsed time, Stop, and **↗ External** system player fallback) so you can inspect clips before deleting.
+- **One-Click Filter Chips & Smart Origin Classifier:** Automatically identifies and counts:
   - **Screenshots** (`IMG_####.PNG`)
   - **Downloaded / Saved (Non-iPhone)** (saved web/app photos & videos like `CQQV0258.JPG`, `QXRO0067.MOV`, `.MP4`, `.GIF`, `.WEBP`)
-  - **Screenshots + Downloaded** (one-click cleanup combo for freeing storage fast)
-  - **iPhone Camera** & **Screen Recordings** (`RPReplay_*`)
+  - **Videos** & **Large Media (≥ 25 MB)** (surface heavy videos & files instantly to reclaim gigabytes)
 - **Date Range Filter with Smart Folder Pruning:**
-  - Filter by **Last 30 Days**, **Last 3 Months**, **Last 6 Months**, **Last Year**, **Custom Year**, or **All Dates**.
+  - Filter by **Last 30 Days**, **Last 3 Months**, **Last 6 Months**, **Last Year**, **Custom Year** (10-year dropdown), or **All Dates**, sorted newest-first by Modified date.
   - On large Windows WPD libraries, skips out-of-range `YYYYMM` folders automatically and caches scanned folders in memory so switching date ranges is instant.
 
 ### Two Safe Deletion Modes

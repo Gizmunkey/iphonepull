@@ -13,6 +13,11 @@ SRC = ROOT / "src"
 ONEFILE = os.environ.get("POCKETPULL_ONEFILE", "1") == "1"
 
 datas = []
+assets_dir = ROOT / "assets"
+if assets_dir.exists():
+    datas.append((str(assets_dir), "assets"))
+icon_ico = assets_dir / "iphonepull.ico"
+exe_icon = str(icon_ico) if (sys.platform == "win32" and icon_ico.exists()) else None
 binaries = []
 hiddenimports = [
     "pocketpull",
@@ -23,6 +28,9 @@ hiddenimports = [
     "pocketpull.backends.composite_backend",
     "pocketpull.backends.demo_backend",
     "pocketpull.core.thumbnails",
+    "pocketpull.core.resources",
+    "pocketpull.core.usbmux_setup",
+    "pocketpull.gui.gallery_view",
     "pillow_heif",
     "PIL._tkinter_finder",
     "PySide6.QtMultimedia",
@@ -99,6 +107,7 @@ if ONEFILE and sys.platform != "darwin":
         a.datas,
         [],
         name="iPhonePull",
+        icon=exe_icon,
         debug=False,
         bootloader_ignore_signals=False,
         strip=False,
@@ -113,6 +122,7 @@ else:
         [],
         exclude_binaries=True,
         name="iPhonePull",
+        icon=exe_icon,
         debug=False,
         bootloader_ignore_signals=False,
         strip=False,
