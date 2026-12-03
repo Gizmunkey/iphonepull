@@ -40,6 +40,11 @@ build = [
     "pyinstaller>=6.0.0",
 ]
 
+[project.urls]
+Homepage = "https://github.com/Gizmunkey/iphonepull"
+Repository = "https://github.com/Gizmunkey/iphonepull"
+Issues = "https://github.com/Gizmunkey/iphonepull/issues"
+
 [project.scripts]
 iphone-pull = "pocketpull.app:main"
 iphone-pull-cli = "pocketpull.cli:main"
