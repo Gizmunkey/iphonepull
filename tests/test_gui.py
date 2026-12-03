@@ -114,7 +114,7 @@ def test_gui_large_custom_year_streaming_does_not_hang() -> None:
         assert _pump_events(app, lambda: win._table.rowCount() > 0)
 
         # Switch to Custom Year and select 2024 from the non-editable 10-year dropdown
-        idx_custom = win._date_filter_combo.findData(DateFilterPreset.CUSTOM_YEAR)
+        idx_custom = win._date_filter_combo.findData(DateFilterPreset.CUSTOM_YEAR.value)
         assert idx_custom >= 0
         win._date_filter_combo.setCurrentIndex(idx_custom)
         assert not win._custom_year_combo.isEditable()
@@ -124,22 +124,43 @@ def test_gui_large_custom_year_streaming_does_not_hang() -> None:
         win._custom_year_combo.setCurrentIndex(idx_2024)
         app.processEvents()
 
+        # Verify _active_date_filter genuinely resolves CUSTOM_YEAR + 2024 (not ALL!)
+        active_spec = win._active_date_filter()
+        assert active_spec.preset == DateFilterPreset.CUSTOM_YEAR
+        assert active_spec.custom_year == 2024
+
         win._section_files = []
         win._visible_files = []
         win._populate_table([])
         win._table.setSortingEnabled(False)
         gen = win._scan_generation
-        dt_2024 = datetime(2024, 6, 15, 12, 0, 0)
+        dt_2024_early = datetime(2024, 2, 10, 10, 0, 0)
+        dt_2024_late = datetime(2024, 11, 20, 15, 30, 0)
+        dt_2021_old = datetime(2021, 5, 1, 8, 0, 0)
 
         t0 = time.monotonic()
         all_items: list[RemoteFile] = []
+        # Include an out-of-range 2021 item that MUST be excluded when 2024 is selected!
+        old_item = RemoteFile(
+            remote_path="/Internal Storage/202105_a/OLD_0001.JPG",
+            name="OLD_0001.JPG",
+            size=500_000,
+            modified_at=dt_2021_old,
+            section=FileSection.PHOTOS_VIDEOS,
+            relative_path="202105_a/OLD_0001.JPG",
+            source_label="202105_a",
+        )
+        all_items.append(old_item)
+        win._on_section_batch(gen, FileSection.PHOTOS_VIDEOS, [old_item])
+
         for b_idx in range(10):
+            batch_dt = dt_2024_late if b_idx == 9 else dt_2024_early
             batch = [
                 RemoteFile(
                     remote_path=f"/Internal Storage/202406_a/IMG_{b_idx:02d}{i:03d}.JPG",
                     name=f"IMG_{b_idx:02d}{i:03d}.JPG",
                     size=1_500_000,
-                    modified_at=dt_2024,
+                    modified_at=batch_dt,
                     section=FileSection.PHOTOS_VIDEOS,
                     relative_path=f"202406_a/IMG_{b_idx:02d}{i:03d}.JPG",
                     source_label="202406_a",
@@ -152,8 +173,18 @@ def test_gui_large_custom_year_streaming_does_not_hang() -> None:
         app.processEvents()
         elapsed = time.monotonic() - t0
 
+        # Out-of-range 2021 file must be excluded (exact 5,000 rows from 2024)
         assert win._table.rowCount() == 5000
+        # Default sort must place newest 2024-11-20 item at Row 0!
+        assert win._table.item(0, 6).text().startswith("2024-11-20")
         assert elapsed < 5.0, f"5,000-row Custom Year streaming took too long: {elapsed:.2f}s"
+
+        # Also test Last 30 Days actually excludes 2024/2021 files!
+        idx_30 = win._date_filter_combo.findData(DateFilterPreset.LAST_30_DAYS.value)
+        win._date_filter_combo.setCurrentIndex(idx_30)
+        app.processEvents()
+        assert win._active_date_filter().preset == DateFilterPreset.LAST_30_DAYS
+        assert win._table.rowCount() == 0
     finally:
         win.close()
         app.processEvents()

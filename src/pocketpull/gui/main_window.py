@@ -757,7 +757,7 @@ class MainWindow(QMainWindow):
         # Date range filter (prunes WPD YYYYMM folders for instant scanning!)
         self._date_filter_combo = QComboBox()
         for preset in DateFilterPreset:
-            self._date_filter_combo.addItem(preset.label, preset)
+            self._date_filter_combo.addItem(preset.label, preset.value)
         self._date_filter_combo.currentIndexChanged.connect(self._on_date_filter_changed)
         filter_row.addWidget(self._date_filter_combo)
 
@@ -867,6 +867,9 @@ class MainWindow(QMainWindow):
         hdr.setSectionResizeMode(6, QHeaderView.ResizeMode.Interactive)
         self._table.setColumnWidth(6, 132)
         hdr.setSectionResizeMode(7, QHeaderView.ResizeMode.Stretch)
+        # Default sort: Modified date, newest first
+        hdr.setSortIndicatorShown(True)
+        hdr.setSortIndicator(6, Qt.SortOrder.DescendingOrder)
 
         self._browser_splitter.addWidget(self._table)
         self._preview_panel = self._build_preview_panel()
@@ -1020,12 +1023,12 @@ class MainWindow(QMainWindow):
 
         self._org_combo = QComboBox()
         for mode in OrganizationMode:
-            self._org_combo.addItem(mode.label, mode)
+            self._org_combo.addItem(mode.label, mode.value)
         dest_row.addWidget(self._org_combo)
 
         self._collision_combo = QComboBox()
         for pol in CollisionPolicy:
-            self._collision_combo.addItem(pol.label, pol)
+            self._collision_combo.addItem(pol.label, pol.value)
         dest_row.addWidget(self._collision_combo)
 
         layout.addWidget(self._dest_row_widget)
@@ -1227,12 +1230,12 @@ class MainWindow(QMainWindow):
         # so the user sees recent photos in < 1s instead of scanning 100+ folders upfront.
         self._date_filter_combo.blockSignals(True)
         if info.backend_kind == "windows_wpd" and len(photo_folders) > 12:
-            idx_30 = self._date_filter_combo.findData(DateFilterPreset.LAST_30_DAYS)
+            idx_30 = self._date_filter_combo.findData(DateFilterPreset.LAST_30_DAYS.value)
             if idx_30 >= 0:
                 self._date_filter_combo.setCurrentIndex(idx_30)
             self._custom_year_combo.setVisible(False)
         else:
-            idx_all = self._date_filter_combo.findData(DateFilterPreset.ALL)
+            idx_all = self._date_filter_combo.findData(DateFilterPreset.ALL.value)
             if idx_all >= 0:
                 self._date_filter_combo.setCurrentIndex(idx_all)
             self._custom_year_combo.setVisible(False)
@@ -1305,10 +1308,15 @@ class MainWindow(QMainWindow):
                 self._custom_year_combo.setCurrentIndex(idx)
         self._custom_year_combo.blockSignals(False)
 
+    def _current_date_preset(self) -> DateFilterPreset:
+        raw = self._date_filter_combo.currentData()
+        try:
+            return DateFilterPreset(raw)
+        except Exception:
+            return DateFilterPreset.ALL
+
     def _active_date_filter(self) -> DateFilterSpec:
-        preset = self._date_filter_combo.currentData()
-        if not isinstance(preset, DateFilterPreset):
-            preset = DateFilterPreset.ALL
+        preset = self._current_date_preset()
         custom_year: Optional[int] = None
         if preset == DateFilterPreset.CUSTOM_YEAR:
             yr_data = self._custom_year_combo.currentData()
@@ -1327,7 +1335,7 @@ class MainWindow(QMainWindow):
             self._folder_filter.blockSignals(False)
 
     def _on_date_filter_changed(self) -> None:
-        preset = self._date_filter_combo.currentData()
+        preset = self._current_date_preset()
         is_custom = preset == DateFilterPreset.CUSTOM_YEAR
         self._custom_year_combo.setVisible(is_custom)
         self._reset_folder_filter_to_all()
@@ -1340,7 +1348,7 @@ class MainWindow(QMainWindow):
             self._apply_filters()
 
     def _on_custom_year_changed(self, _index: int = -1) -> None:
-        if self._date_filter_combo.currentData() != DateFilterPreset.CUSTOM_YEAR:
+        if self._current_date_preset() != DateFilterPreset.CUSTOM_YEAR:
             return
         self._reset_folder_filter_to_all()
         dev = self._active_backend.current_device()
@@ -1437,6 +1445,17 @@ class MainWindow(QMainWindow):
         self._append_rows_matching_filter(batch)
         self._update_section_stats_badge()
 
+    def _apply_current_table_sort(self) -> None:
+        hdr = self._table.horizontalHeader()
+        col = hdr.sortIndicatorSection()
+        order = hdr.sortIndicatorOrder()
+        if col <= 0 or col >= self._table.columnCount():
+            col = 6  # Modified date
+            order = Qt.SortOrder.DescendingOrder
+            hdr.setSortIndicator(col, order)
+        self._table.setSortingEnabled(True)
+        self._table.sortItems(col, order)
+
     def _on_section_loaded(self, gen: int, section: FileSection, files: list[RemoteFile]) -> None:
         if gen != self._scan_generation:
             return
@@ -1449,8 +1468,11 @@ class MainWindow(QMainWindow):
         if not self._streamed_any_batch:
             self._apply_filters()
         else:
-            self._table.setSortingEnabled(True)
+            self._apply_current_table_sort()
             self._update_section_stats_badge()
+            if self._table.rowCount() > 0:
+                self._table.selectRow(0)
+                self._update_preview_for_row(0)
 
     def _on_section_error(self, gen: int, message: str) -> None:
         if gen != self._scan_generation:
@@ -1553,9 +1575,9 @@ class MainWindow(QMainWindow):
         for row, rf in enumerate(files):
             self._fill_table_row(row, rf)
 
-        self._table.setSortingEnabled(True)
         self._table.setUpdatesEnabled(True)
         self._table.blockSignals(False)
+        self._apply_current_table_sort()
         self._updating_table = False
         self._update_selection_summary()
         if files:
@@ -2038,8 +2060,8 @@ class MainWindow(QMainWindow):
             delete_after_transfer=delete_after,
             delete_only=delete_only,
             verify_size=True,
-            organization=self._org_combo.currentData(),
-            collision_policy=self._collision_combo.currentData(),
+            organization=OrganizationMode(self._org_combo.currentData()),
+            collision_policy=CollisionPolicy(self._collision_combo.currentData()),
             dry_run=dry_run,
         )
 
