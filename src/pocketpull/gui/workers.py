@@ -39,9 +39,9 @@ class DeviceScanWorker(QThread):
 
 
 class ConnectWorker(QThread):
-    """Connects to a chosen device and loads file-sharing app metadata."""
+    """Connects to a chosen device and loads app & folder metadata."""
 
-    connected = Signal(object, list)  # DeviceInfo, list[AppContainer]
+    connected = Signal(object, list, list)  # DeviceInfo, list[AppContainer], list[tuple[str, str]]
     failed = Signal(str)
 
     def __init__(self, backend: DeviceBackend, udid: str, parent=None) -> None:
@@ -56,15 +56,20 @@ class ConnectWorker(QThread):
                 apps = self._backend.list_file_sharing_apps()
             except Exception:
                 apps = []
-            self.connected.emit(info, apps)
+            try:
+                photo_folders = self._backend.list_section_folders(FileSection.PHOTOS_VIDEOS)
+            except Exception:
+                photo_folders = []
+            self.connected.emit(info, apps, photo_folders)
         except Exception as exc:
             self.failed.emit(str(exc))
 
 
 class SectionScanWorker(QThread):
-    """Scans a file section on the connected iPhone."""
+    """Scans a file section on the connected iPhone with streaming batches and cancel support."""
 
     status_updated = Signal(str)
+    files_batch = Signal(object, list)  # FileSection, list[RemoteFile]
     files_loaded = Signal(object, list)  # FileSection, list[RemoteFile]
     failed = Signal(str)
 
@@ -81,6 +86,10 @@ class SectionScanWorker(QThread):
         self._section = section
         self._app_bundle_id = app_bundle_id
         self._root_path = root_path
+        self._cancel_event = threading.Event()
+
+    def request_cancel(self) -> None:
+        self._cancel_event.set()
 
     def run(self) -> None:
         try:
@@ -89,6 +98,8 @@ class SectionScanWorker(QThread):
                 app_bundle_id=self._app_bundle_id,
                 root_path=self._root_path,
                 progress_cb=lambda msg: self.status_updated.emit(msg),
+                batch_cb=lambda batch: self.files_batch.emit(self._section, batch),
+                cancel_check=self._cancel_event.is_set,
             )
             self.files_loaded.emit(self._section, files)
         except Exception as exc:

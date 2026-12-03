@@ -22,8 +22,9 @@ T = TypeVar("T")
 _STGM_READ = 0
 _PORTABLE_DEVICE_DELETE_NO_RECURSION = 0
 
-# WPD GUIDs & Property IDs (from Microsoft PortableDevice.h)
+# WPD GUIDs & Property IDs (verified against PortableDevice.h and live iOS WPD)
 _GUID_OBJECT_PROPERTIES = "{EF6B490D-5CD8-437A-AFFC-DA8B60EE4A3C}"
+_PID_OBJECT_ID = 2
 _PID_OBJECT_NAME = 4
 _PID_OBJECT_CONTENT_TYPE = 7
 _PID_OBJECT_SIZE = 11
@@ -36,19 +37,20 @@ _GUID_STORAGE_PROPERTIES = "{01A3057A-74D6-4E80-BEA7-DC4C212CE50A}"
 _PID_STORAGE_CAPACITY = 4
 _PID_STORAGE_FREE_SPACE = 5
 
-_GUID_RESOURCE_PROPERTIES = "{E81E79BE-34F0-41BF-B53F-F1A06AE87842}"
+_GUID_RESOURCE_DEFAULT = "{E81E79BE-34F0-41BF-B53F-F1A06AE87842}"
 _PID_RESOURCE_DEFAULT = 0
-_PID_RESOURCE_THUMBNAIL = 1
+
+_GUID_RESOURCE_THUMBNAIL = "{C7C407BA-98FA-46B5-9960-23FEC124CFDE}"
+_PID_RESOURCE_THUMBNAIL = 0
 
 _GUID_CLIENT_INFO = "{204D9F0C-2292-4080-9F42-40664E70F859}"
 _PID_CLIENT_NAME = 2
 _PID_CLIENT_MAJOR_VERSION = 3
 _PID_CLIENT_MINOR_VERSION = 4
 _PID_CLIENT_REVISION = 5
-_PID_CLIENT_SECURITY_QOS = 8
 
 _CONTENT_TYPE_FUNCTIONAL = "{99ED0160-17FF-4C44-9D98-1D7A6F941921}"
-_CONTENT_TYPE_FOLDER = "{27E2E392-A111-48E0-AB0C-E17709705FDE}"
+_CONTENT_TYPE_FOLDER = "{27E2E392-A111-48E0-AB0C-E17705A05F85}"
 
 _OLE_EPOCH = datetime(1899, 12, 30)
 
@@ -72,6 +74,20 @@ def _ole_date_to_datetime(ole_days: float) -> Optional[datetime]:
         return _OLE_EPOCH + timedelta(days=float(ole_days))
     except (OverflowError, ValueError):
         return None
+
+
+def _extract_propvariant_date(pv: Any) -> Optional[datetime]:
+    """Extract datetime from a comtypes tag_inner_PROPVARIANT if vt == VT_DATE (7)."""
+    if getattr(pv, "vt", 0) != 7:
+        return None
+    try:
+        fields = getattr(pv, "_fields_", ())
+        if fields:
+            union = getattr(pv, fields[-1][0])
+            return _ole_date_to_datetime(float(union.date))
+    except Exception:
+        pass
+    return None
 
 
 class _ComThreadRunner:
@@ -140,15 +156,6 @@ class WindowsWpdBackend(DeviceBackend):
             self._types = comtypes.client.GetModule("PortableDeviceTypes.dll")
         return self._api, self._types
 
-    def _make_type_key(self, guid_str: str, pid: int) -> Any:
-        import comtypes
-
-        _, types = self._ensure_modules()
-        pk = types._tagpropertykey()
-        pk.fmtid = comtypes.GUID(guid_str)
-        pk.pid = pid
-        return pk
-
     def _make_api_key(self, guid_str: str, pid: int) -> Any:
         import comtypes
 
@@ -158,13 +165,14 @@ class WindowsWpdBackend(DeviceBackend):
         pk.pid = pid
         return pk
 
-    def _read_manager_string(self, getter: Callable[..., Any], dev_id: str) -> str:
+    def _read_manager_string(self, com_getter: Callable[..., Any], dev_id: str) -> str:
         try:
-            _, length = getter(dev_id, None, 0)
-            if not length:
+            length = ctypes.c_ulong(0)
+            com_getter(dev_id, None, ctypes.byref(length))
+            if not length.value:
                 return ""
-            buf = (ctypes.c_ushort * length)()
-            getter(dev_id, buf, length)
+            buf = (ctypes.c_ushort * length.value)()
+            com_getter(dev_id, buf, ctypes.byref(length))
             return ctypes.wstring_at(ctypes.addressof(buf)).strip("\x00 ").strip()
         except Exception:
             return ""
@@ -186,21 +194,28 @@ class WindowsWpdBackend(DeviceBackend):
         mgr = comtypes.client.CreateObject(
             api.PortableDeviceManager, interface=api.IPortableDeviceManager
         )
-        _, count = mgr.GetDevices(None, 0)
-        if not count:
+        try:
+            mgr.RefreshDeviceList()
+        except Exception:
+            pass
+
+        # Use raw COM call so NULL pPnPDeviceIDs genuinely queries device count
+        count = ctypes.c_ulong(0)
+        mgr._IPortableDeviceManager__com_GetDevices(None, ctypes.byref(count))
+        if not count.value:
             return []
 
-        id_array = (ctypes.c_wchar_p * count)()
-        mgr.GetDevices(id_array, count)
+        id_array = (ctypes.c_wchar_p * count.value)()
+        mgr._IPortableDeviceManager__com_GetDevices(id_array, ctypes.byref(count))
 
         devices: list[DeviceInfo] = []
-        for idx in range(count):
+        for idx in range(count.value):
             pnp_id = id_array[idx]
             if not pnp_id:
                 continue
-            friendly = self._read_manager_string(mgr.GetDeviceFriendlyName, pnp_id)
-            manufacturer = self._read_manager_string(mgr.GetDeviceManufacturer, pnp_id)
-            description = self._read_manager_string(mgr.GetDeviceDescription, pnp_id)
+            friendly = self._read_manager_string(mgr._IPortableDeviceManager__com_GetDeviceFriendlyName, pnp_id)
+            manufacturer = self._read_manager_string(mgr._IPortableDeviceManager__com_GetDeviceManufacturer, pnp_id)
+            description = self._read_manager_string(mgr._IPortableDeviceManager__com_GetDeviceDescription, pnp_id)
 
             combined = f"{friendly} {manufacturer} {description} {pnp_id}".lower()
             is_apple = any(tok in combined for tok in ("apple", "iphone", "ipad", "vid_05ac"))
@@ -241,23 +256,25 @@ class WindowsWpdBackend(DeviceBackend):
         api, types = self._ensure_modules()
 
         client_info = comtypes.client.CreateObject(
-            types.PortableDeviceValues, interface=types.IPortableDeviceValues
+            types.PortableDeviceValues, interface=api.IPortableDeviceValues
         )
-        client_info.SetStringValue(self._make_type_key(_GUID_CLIENT_INFO, _PID_CLIENT_NAME), "PocketPull")
-        client_info.SetUnsignedIntegerValue(self._make_type_key(_GUID_CLIENT_INFO, _PID_CLIENT_MAJOR_VERSION), 0)
-        client_info.SetUnsignedIntegerValue(self._make_type_key(_GUID_CLIENT_INFO, _PID_CLIENT_MINOR_VERSION), 1)
-        client_info.SetUnsignedIntegerValue(self._make_type_key(_GUID_CLIENT_INFO, _PID_CLIENT_REVISION), 0)
+        client_info.SetStringValue(self._make_api_key(_GUID_CLIENT_INFO, _PID_CLIENT_NAME), "PocketPull")
+        client_info.SetUnsignedIntegerValue(self._make_api_key(_GUID_CLIENT_INFO, _PID_CLIENT_MAJOR_VERSION), 0)
+        client_info.SetUnsignedIntegerValue(self._make_api_key(_GUID_CLIENT_INFO, _PID_CLIENT_MINOR_VERSION), 1)
+        client_info.SetUnsignedIntegerValue(self._make_api_key(_GUID_CLIENT_INFO, _PID_CLIENT_REVISION), 0)
 
         device = comtypes.client.CreateObject(api.PortableDevice, interface=api.IPortableDevice)
         device.Open(udid, client_info)
         content = device.Content()
 
-        # Fetch friendly name & storage capacity if exposed
         mgr = comtypes.client.CreateObject(
             api.PortableDeviceManager, interface=api.IPortableDeviceManager
         )
-        friendly = self._read_manager_string(mgr.GetDeviceFriendlyName, udid) or "Apple iPhone"
-        desc = self._read_manager_string(mgr.GetDeviceDescription, udid)
+        friendly = (
+            self._read_manager_string(mgr._IPortableDeviceManager__com_GetDeviceFriendlyName, udid)
+            or "Apple iPhone"
+        )
+        desc = self._read_manager_string(mgr._IPortableDeviceManager__com_GetDeviceDescription, udid)
         total_disk, free_disk = self._read_storage_stats_sta(content)
 
         self._device = device
@@ -278,8 +295,8 @@ class WindowsWpdBackend(DeviceBackend):
     def _read_storage_stats_sta(self, content: Any) -> tuple[Optional[int], Optional[int]]:
         try:
             props = content.Properties()
-            k_cap = self._make_type_key(_GUID_STORAGE_PROPERTIES, _PID_STORAGE_CAPACITY)
-            k_free = self._make_type_key(_GUID_STORAGE_PROPERTIES, _PID_STORAGE_FREE_SPACE)
+            k_cap = self._make_api_key(_GUID_STORAGE_PROPERTIES, _PID_STORAGE_CAPACITY)
+            k_free = self._make_api_key(_GUID_STORAGE_PROPERTIES, _PID_STORAGE_FREE_SPACE)
             for child_id in self._enum_children_sta(content, "DEVICE"):
                 try:
                     vals = props.GetValues(child_id, None)
@@ -320,38 +337,50 @@ class WindowsWpdBackend(DeviceBackend):
     def _enum_children_sta(self, content: Any, parent_id: str) -> list[str]:
         enum_ids = content.EnumObjects(0, parent_id, None)
         result: list[str] = []
+        batch_size = 64
         while True:
+            buf = (ctypes.c_wchar_p * batch_size)()
+            fetched = ctypes.c_ulong(0)
             try:
-                obj_id, fetched = enum_ids.Next(1, 0)
+                hr = enum_ids._IEnumPortableDeviceObjectIDs__com_Next(
+                    batch_size, buf, ctypes.byref(fetched)
+                )
             except Exception:
                 break
-            if not fetched or not obj_id:
+            if not fetched.value:
                 break
-            result.append(str(obj_id))
+            for i in range(fetched.value):
+                if buf[i]:
+                    result.append(str(buf[i]))
+            if hr != 0:
+                break
         return result
 
-    def _read_object_meta_sta(self, props: Any, obj_id: str) -> dict[str, Any]:
+    def _make_meta_key_collection(self) -> tuple[Any, dict[str, Any]]:
         import comtypes.client
 
-        _, types = self._ensure_modules()
+        api, types = self._ensure_modules()
         key_coll = comtypes.client.CreateObject(
-            types.PortableDeviceKeyCollection, interface=types.IPortableDeviceKeyCollection
+            types.PortableDeviceKeyCollection, interface=api.IPortableDeviceKeyCollection
         )
-        k_name = self._make_type_key(_GUID_OBJECT_PROPERTIES, _PID_OBJECT_NAME)
-        k_orig = self._make_type_key(_GUID_OBJECT_PROPERTIES, _PID_OBJECT_ORIGINAL_FILE_NAME)
-        k_size = self._make_type_key(_GUID_OBJECT_PROPERTIES, _PID_OBJECT_SIZE)
-        k_type = self._make_type_key(_GUID_OBJECT_PROPERTIES, _PID_OBJECT_CONTENT_TYPE)
-        k_mod = self._make_type_key(_GUID_OBJECT_PROPERTIES, _PID_OBJECT_DATE_MODIFIED)
-        k_cre = self._make_type_key(_GUID_OBJECT_PROPERTIES, _PID_OBJECT_DATE_CREATED)
-        k_auth = self._make_type_key(_GUID_OBJECT_PROPERTIES, _PID_OBJECT_DATE_AUTHORED)
-
-        for k in (k_name, k_orig, k_size, k_type, k_mod, k_cre, k_auth):
+        keys = {
+            "name": self._make_api_key(_GUID_OBJECT_PROPERTIES, _PID_OBJECT_NAME),
+            "orig": self._make_api_key(_GUID_OBJECT_PROPERTIES, _PID_OBJECT_ORIGINAL_FILE_NAME),
+            "size": self._make_api_key(_GUID_OBJECT_PROPERTIES, _PID_OBJECT_SIZE),
+            "type": self._make_api_key(_GUID_OBJECT_PROPERTIES, _PID_OBJECT_CONTENT_TYPE),
+            "mod": self._make_api_key(_GUID_OBJECT_PROPERTIES, _PID_OBJECT_DATE_MODIFIED),
+            "cre": self._make_api_key(_GUID_OBJECT_PROPERTIES, _PID_OBJECT_DATE_CREATED),
+            "auth": self._make_api_key(_GUID_OBJECT_PROPERTIES, _PID_OBJECT_DATE_AUTHORED),
+        }
+        for k in keys.values():
             key_coll.Add(k)
+        return key_coll, keys
 
+    def _read_object_meta_sta(self, props: Any, obj_id: str, key_coll: Any, keys: dict[str, Any]) -> dict[str, Any]:
         vals = props.GetValues(obj_id, key_coll)
 
         name = ""
-        for k in (k_orig, k_name):
+        for k in (keys["orig"], keys["name"]):
             try:
                 v = vals.GetStringValue(k)
                 if v:
@@ -362,26 +391,24 @@ class WindowsWpdBackend(DeviceBackend):
 
         content_type = ""
         try:
-            content_type = str(vals.GetGuidValue(k_type)).upper()
+            content_type = str(vals.GetGuidValue(keys["type"])).upper()
         except Exception:
             pass
 
         size = 0
         try:
-            size = int(vals.GetUnsignedLargeIntegerValue(k_size))
+            size = int(vals.GetUnsignedLargeIntegerValue(keys["size"]))
         except Exception:
             pass
 
         modified_at: Optional[datetime] = None
-        for k in (k_mod, k_auth, k_cre):
+        for k in (keys["mod"], keys["auth"], keys["cre"]):
             try:
                 pv = vals.GetValue(k)
-                # VT_DATE = 7 -> stored in double field
-                if getattr(pv, "vt", 0) == 7:
-                    dt = _ole_date_to_datetime(float(pv._.date))
-                    if dt is not None:
-                        modified_at = dt
-                        break
+                dt = _extract_propvariant_date(pv)
+                if dt is not None:
+                    modified_at = dt
+                    break
             except Exception:
                 pass
 
@@ -393,12 +420,54 @@ class WindowsWpdBackend(DeviceBackend):
             "is_container": is_container,
         }
 
+    def list_section_folders(self, section: FileSection) -> list[tuple[str, str]]:
+        if section not in self.supported_sections() or self._runner is None or self._content is None:
+            return []
+        try:
+            return self._runner.run(self._list_folders_sta)
+        except Exception:
+            return []
+
+    def _list_folders_sta(self) -> list[tuple[str, str]]:
+        assert self._content is not None
+        props = self._content.Properties()
+        key_coll, keys = self._make_meta_key_collection()
+        folders: list[tuple[str, str]] = []
+
+        # Walk top-level storage containers -> DCIM/monthly subfolders
+        for storage_id in self._enum_children_sta(self._content, "DEVICE"):
+            for child_id in self._enum_children_sta(self._content, storage_id):
+                try:
+                    meta = self._read_object_meta_sta(props, child_id, key_coll, keys)
+                except Exception:
+                    continue
+                if not meta["is_container"]:
+                    continue
+                name = meta["name"]
+                if name.upper() == "DCIM":
+                    # Expand DCIM/100APPLE, DCIM/101APPLE, etc.
+                    for sub_id in self._enum_children_sta(self._content, child_id):
+                        try:
+                            sub_meta = self._read_object_meta_sta(props, sub_id, key_coll, keys)
+                            if sub_meta["is_container"]:
+                                folders.append((f"DCIM/{sub_meta['name']}", sub_id))
+                        except Exception:
+                            continue
+                else:
+                    folders.append((name, child_id))
+
+        # Sort newest monthly folders first (e.g., 202611_a before 201705_a)
+        folders.sort(key=lambda pair: pair[0].lower(), reverse=True)
+        return folders
+
     def list_section_files(
         self,
         section: FileSection,
         app_bundle_id: Optional[str] = None,
         root_path: Optional[str] = None,
         progress_cb: Optional[Callable[[str], None]] = None,
+        batch_cb: Optional[Callable[[list[RemoteFile]], None]] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
     ) -> list[RemoteFile]:
         if section not in self.supported_sections():
             raise BackendError(
@@ -410,7 +479,9 @@ class WindowsWpdBackend(DeviceBackend):
         if self._runner is None or self._content is None:
             raise BackendError("No Windows WPD device is connected.")
         try:
-            return self._runner.run(lambda: self._walk_wpd_sta(section, progress_cb))
+            return self._runner.run(
+                lambda: self._walk_wpd_sta(section, root_path, progress_cb, batch_cb, cancel_check)
+            )
         except BackendError:
             raise
         except Exception as exc:
@@ -419,44 +490,74 @@ class WindowsWpdBackend(DeviceBackend):
     def _walk_wpd_sta(
         self,
         section: FileSection,
+        root_path: Optional[str],
         progress_cb: Optional[Callable[[str], None]],
+        batch_cb: Optional[Callable[[list[RemoteFile]], None]],
+        cancel_check: Optional[Callable[[], bool]],
     ) -> list[RemoteFile]:
         assert self._content is not None
         props = self._content.Properties()
+        key_coll, keys = self._make_meta_key_collection()
         files: list[RemoteFile] = []
 
-        stack: list[tuple[str, str]] = [("DEVICE", "")]
+        # Allow scoping directly to a single folder object_id for instant loading
+        if root_path and root_path != "/" and not root_path.startswith("/"):
+            try:
+                root_meta = self._read_object_meta_sta(props, root_path, key_coll, keys)
+                start_prefix = root_meta["name"]
+            except Exception:
+                start_prefix = root_path
+            stack: list[tuple[str, str]] = [(root_path, start_prefix)]
+        else:
+            # Start from DEVICE; sort first-level folders newest-first so recent photos appear immediately
+            stack = [("DEVICE", "")]
+
         while stack:
+            if cancel_check and cancel_check():
+                break
             parent_id, prefix = stack.pop()
             if progress_cb and prefix:
-                progress_cb(f"Scanning Windows PTP/WPD: /{prefix}")
-            for child_id in self._enum_children_sta(self._content, parent_id):
+                progress_cb(f"Scanning /{prefix} ({len(files)} files loaded)...")
+
+            children = self._enum_children_sta(self._content, parent_id)
+            folder_batch: list[RemoteFile] = []
+            subfolders: list[tuple[str, str]] = []
+
+            for child_id in children:
+                if cancel_check and cancel_check():
+                    break
                 try:
-                    meta = self._read_object_meta_sta(props, child_id)
+                    meta = self._read_object_meta_sta(props, child_id, key_coll, keys)
                 except Exception:
                     continue
                 name = meta["name"]
                 rel = f"{prefix}/{name}" if prefix else name
                 if meta["is_container"]:
-                    stack.append((child_id, rel))
+                    subfolders.append((child_id, rel))
                 else:
-                    # Normalize path like Internal Storage/DCIM/100APPLE/IMG_0001.JPG
                     dcim_idx = rel.upper().find("DCIM/")
                     clean_rel = rel[dcim_idx:] if dcim_idx >= 0 else rel
-                    files.append(
-                        RemoteFile(
-                            remote_path="/" + rel.lstrip("/"),
-                            name=name,
-                            size=meta["size"],
-                            modified_at=meta["modified_at"],
-                            section=section,
-                            relative_path=clean_rel,
-                            source_label="Camera Roll (WPD)",
-                            object_id=child_id,
-                        )
+                    rf = RemoteFile(
+                        remote_path="/" + rel.lstrip("/"),
+                        name=name,
+                        size=meta["size"],
+                        modified_at=meta["modified_at"],
+                        section=section,
+                        relative_path=clean_rel,
+                        source_label=prefix.split("/")[-1] if prefix else "Camera Roll (WPD)",
+                        object_id=child_id,
                     )
+                    files.append(rf)
+                    folder_batch.append(rf)
 
-        files.sort(key=lambda r: r.remote_path.lower())
+            if folder_batch and batch_cb:
+                batch_cb(folder_batch)
+
+            # Push subfolders sorted ascending so LIFO pop visits newest folders FIRST
+            if subfolders:
+                subfolders.sort(key=lambda pair: pair[1].lower())
+                stack.extend(subfolders)
+
         return files
 
     def pull_file(
@@ -487,12 +588,19 @@ class WindowsWpdBackend(DeviceBackend):
         cancel_check: Optional[Callable[[], bool]],
     ) -> int:
         assert self._content is not None
+        api, _ = self._ensure_modules()
         resources = self._content.Transfer()
-        res_key = self._make_api_key(_GUID_RESOURCE_PROPERTIES, _PID_RESOURCE_DEFAULT)
-        optimal_buf, stream = resources.GetStream(
-            remote_file.object_id, res_key, _STGM_READ, 0
+        res_key = self._make_api_key(_GUID_RESOURCE_DEFAULT, _PID_RESOURCE_DEFAULT)
+        optimal_buf = ctypes.c_ulong(0)
+        stream = ctypes.POINTER(api.IStream)()
+        resources._IPortableDeviceResources__com_GetStream(
+            remote_file.object_id,
+            res_key,
+            _STGM_READ,
+            ctypes.byref(optimal_buf),
+            ctypes.byref(stream),
         )
-        chunk_size = max(65536, min(int(optimal_buf or 262144), 1024 * 1024))
+        chunk_size = max(65536, min(int(optimal_buf.value or 262144), 1024 * 1024))
         total = remote_file.size
         written = 0
 
@@ -527,24 +635,25 @@ class WindowsWpdBackend(DeviceBackend):
         import comtypes.client
 
         assert self._content is not None
-        _, types = self._ensure_modules()
+        api, types = self._ensure_modules()
 
-        # Construct a genuine COM VT_LPWSTR PROPVARIANT via IPortableDeviceValues
         vals = comtypes.client.CreateObject(
-            types.PortableDeviceValues, interface=types.IPortableDeviceValues
+            types.PortableDeviceValues, interface=api.IPortableDeviceValues
         )
-        key = self._make_type_key(_GUID_OBJECT_PROPERTIES, 2)  # WPD_OBJECT_ID
+        key = self._make_api_key(_GUID_OBJECT_PROPERTIES, _PID_OBJECT_ID)
         vals.SetStringValue(key, object_id)
         pv = vals.GetValue(key)
 
         coll = comtypes.client.CreateObject(
             types.PortableDevicePropVariantCollection,
-            interface=types.IPortableDevicePropVariantCollection,
+            interface=api.IPortableDevicePropVariantCollection,
         )
         coll.Add(ctypes.byref(pv))
-        self._content.Delete(_PORTABLE_DEVICE_DELETE_NO_RECURSION, coll, None)
+        self._content._IPortableDeviceContent__com_Delete(
+            _PORTABLE_DEVICE_DELETE_NO_RECURSION, coll, None
+        )
 
-    def get_thumbnail(self, remote_file: RemoteFile, max_size: int = 256) -> Optional[bytes]:
+    def get_thumbnail(self, remote_file: RemoteFile, max_size: int = 360) -> Optional[bytes]:
         if self._runner is None or self._content is None or not remote_file.object_id:
             return None
         try:
@@ -559,10 +668,19 @@ class WindowsWpdBackend(DeviceBackend):
 
     def _get_thumbnail_sta(self, object_id: str) -> Optional[bytes]:
         assert self._content is not None
+        api, _ = self._ensure_modules()
         resources = self._content.Transfer()
-        thumb_key = self._make_api_key(_GUID_RESOURCE_PROPERTIES, _PID_RESOURCE_THUMBNAIL)
-        optimal_buf, stream = resources.GetStream(object_id, thumb_key, _STGM_READ, 0)
-        chunk_size = max(16384, min(int(optimal_buf or 65536), 262144))
+        thumb_key = self._make_api_key(_GUID_RESOURCE_THUMBNAIL, _PID_RESOURCE_THUMBNAIL)
+        optimal_buf = ctypes.c_ulong(0)
+        stream = ctypes.POINTER(api.IStream)()
+        resources._IPortableDeviceResources__com_GetStream(
+            object_id,
+            thumb_key,
+            _STGM_READ,
+            ctypes.byref(optimal_buf),
+            ctypes.byref(stream),
+        )
+        chunk_size = max(16384, min(int(optimal_buf.value or 65536), 262144))
         chunks: list[bytes] = []
         total = 0
         while total < 2 * 1024 * 1024:

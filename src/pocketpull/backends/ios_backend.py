@@ -240,6 +240,8 @@ class IOSDeviceBackend(DeviceBackend):
         app_bundle_id: Optional[str] = None,
         root_path: Optional[str] = None,
         progress_cb: Optional[Callable[[str], None]] = None,
+        batch_cb: Optional[Callable[[list[RemoteFile]], None]] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
     ) -> list[RemoteFile]:
         self._ensure_connected()
         try:

@@ -45,15 +45,23 @@ class DeviceBackend(ABC):
         app_bundle_id: Optional[str] = None,
         root_path: Optional[str] = None,
         progress_cb: Optional[Callable[[str], None]] = None,
+        batch_cb: Optional[Callable[[list[RemoteFile]], None]] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
     ) -> list[RemoteFile]:
         """List files belonging to a specific UI section.
 
         Args:
             section: Target section (Photos & Videos, Voice Memos, etc.).
             app_bundle_id: When listing APP_DOCUMENTS, optionally restrict to one app.
-            root_path: Optional subfolder override (mainly for ALL_USB_FILES).
+            root_path: Optional subfolder or WPD object ID override.
             progress_cb: Optional status text callback while scanning.
+            batch_cb: Optional callback receiving incremental batches as folders finish.
+            cancel_check: Optional predicate returning True to stop scanning early.
         """
+
+    def list_section_folders(self, section: FileSection) -> list[tuple[str, str]]:
+        """Return selectable `(display_label, folder_key)` pairs for `section`, if any."""
+        return []
 
     @abstractmethod
     def pull_file(

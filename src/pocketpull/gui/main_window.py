@@ -154,9 +154,11 @@ class MainWindow(QMainWindow):
 
         self._devices: list[DeviceInfo] = []
         self._apps: list[AppContainer] = []
+        self._photo_folders: list[tuple[str, str]] = []
         self._current_section: FileSection = FileSection.PHOTOS_VIDEOS
         self._section_files: list[RemoteFile] = []
         self._visible_files: list[RemoteFile] = []
+        self._streamed_any_batch = False
         self._selected_files: dict[tuple[str, str], RemoteFile] = {}
         self._previewed_file: Optional[RemoteFile] = None
         self._thumb_cache: dict[tuple[str, str], Optional[bytes]] = {}
@@ -395,6 +397,13 @@ class MainWindow(QMainWindow):
         self._kind_filter.currentIndexChanged.connect(self._apply_filters)
         filter_row.addWidget(self._kind_filter)
 
+        # Photo folder selector (shown when device exposes folders in Photos & Videos)
+        self._folder_filter = QComboBox()
+        self._folder_filter.setMinimumWidth(165)
+        self._folder_filter.currentIndexChanged.connect(self._on_folder_filter_changed)
+        self._folder_filter.setVisible(False)
+        filter_row.addWidget(self._folder_filter)
+
         # App selector (shown only for APP_DOCUMENTS)
         self._app_filter = QComboBox()
         self._app_filter.setMinimumWidth(190)
@@ -431,11 +440,19 @@ class MainWindow(QMainWindow):
 
         layout.addLayout(filter_row)
 
-        # Status line during scans
+        # Status line during scans + Stop Scan button
+        scan_row = QHBoxLayout()
+        scan_row.setSpacing(8)
         self._scan_status_label = QLabel("")
         self._scan_status_label.setObjectName("MutedText")
         self._scan_status_label.setVisible(False)
-        layout.addWidget(self._scan_status_label)
+        scan_row.addWidget(self._scan_status_label, stretch=1)
+
+        self._stop_scan_btn = QPushButton("⏹ Stop Scan")
+        self._stop_scan_btn.setVisible(False)
+        self._stop_scan_btn.clicked.connect(self._stop_section_scan)
+        scan_row.addWidget(self._stop_scan_btn)
+        layout.addLayout(scan_row)
 
         # Splitter: File Table + Right Preview Panel
         self._browser_splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -699,8 +716,14 @@ class MainWindow(QMainWindow):
         self._connect_worker.failed.connect(self._on_connect_error)
         self._connect_worker.start()
 
-    def _on_device_connected(self, info: DeviceInfo, apps: list[AppContainer]) -> None:
+    def _on_device_connected(
+        self,
+        info: DeviceInfo,
+        apps: list[AppContainer],
+        photo_folders: list[tuple[str, str]],
+    ) -> None:
         self._apps = apps
+        self._photo_folders = photo_folders
         if info.total_disk_bytes and info.free_disk_bytes is not None:
             used = info.used_disk_bytes or 0
             self._storage_badge.setText(
@@ -718,8 +741,20 @@ class MainWindow(QMainWindow):
             self._app_filter.addItem(label, app.bundle_id)
         self._app_filter.blockSignals(False)
 
+        self._folder_filter.blockSignals(True)
+        self._folder_filter.clear()
+        self._folder_filter.addItem(f"All Folders ({len(photo_folders)})", None)
+        for label, folder_id in photo_folders:
+            self._folder_filter.addItem(label, folder_id)
+        self._folder_filter.blockSignals(False)
+        self._folder_filter.setVisible(
+            self._current_section == FileSection.PHOTOS_VIDEOS and len(photo_folders) > 0
+        )
+
         self._workspace_stack.setCurrentIndex(1)
-        self._append_log(f"Connected to {info.display_title} ({len(apps)} file-sharing apps found).")
+        self._append_log(
+            f"Connected to {info.display_title} ({len(photo_folders)} photo folders, {len(apps)} file-sharing apps)."
+        )
         self._load_current_section()
 
     def _on_connect_error(self, message: str) -> None:
@@ -737,6 +772,9 @@ class MainWindow(QMainWindow):
         self._section_desc_label.setText(section.description)
 
         self._app_filter.setVisible(section == FileSection.APP_DOCUMENTS)
+        self._folder_filter.setVisible(
+            section == FileSection.PHOTOS_VIDEOS and len(self._photo_folders) > 0
+        )
         is_all_usb = section == FileSection.ALL_USB_FILES
         self._root_path_input.setVisible(is_all_usb)
         self._root_go_btn.setVisible(is_all_usb)
@@ -755,22 +793,39 @@ class MainWindow(QMainWindow):
         if self._current_section == FileSection.APP_DOCUMENTS and self._active_backend.current_device():
             self._load_current_section()
 
+    def _on_folder_filter_changed(self) -> None:
+        if self._current_section == FileSection.PHOTOS_VIDEOS and self._active_backend.current_device():
+            self._load_current_section()
+
+    def _stop_section_scan(self) -> None:
+        if self._section_worker and self._section_worker.isRunning():
+            self._section_worker.request_cancel()
+            self._scan_status_label.setText("Stopping scan (keeping loaded files)...")
+
     def _load_current_section(self) -> None:
         if self._active_backend.current_device() is None:
             return
         if self._section_worker and self._section_worker.isRunning():
-            return
+            self._section_worker.request_cancel()
+            self._section_worker.wait(1500)
 
         app_id = self._app_filter.currentData() if self._current_section == FileSection.APP_DOCUMENTS else None
-        root_path = (
-            self._root_path_input.text().strip() or "/"
-            if self._current_section == FileSection.ALL_USB_FILES
-            else None
-        )
+        if self._current_section == FileSection.ALL_USB_FILES:
+            root_path = self._root_path_input.text().strip() or "/"
+        elif self._current_section == FileSection.PHOTOS_VIDEOS and self._folder_filter.isVisible():
+            root_path = self._folder_filter.currentData()
+        else:
+            root_path = None
+
+        self._section_files = []
+        self._streamed_any_batch = False
+        self._populate_table([])
+        self._section_stats_badge.setText("Scanning...")
 
         self._refresh_section_btn.setEnabled(False)
         self._scan_status_label.setText(f"Scanning {self._current_section.label}...")
         self._scan_status_label.setVisible(True)
+        self._stop_scan_btn.setVisible(True)
 
         self._section_worker = SectionScanWorker(
             self._active_backend,
@@ -780,85 +835,118 @@ class MainWindow(QMainWindow):
             parent=self,
         )
         self._section_worker.status_updated.connect(self._scan_status_label.setText)
+        self._section_worker.files_batch.connect(self._on_section_batch)
         self._section_worker.files_loaded.connect(self._on_section_loaded)
         self._section_worker.failed.connect(self._on_section_error)
         self._section_worker.start()
 
+    def _on_section_batch(self, section: FileSection, batch: list[RemoteFile]) -> None:
+        if section != self._current_section or not batch:
+            return
+        self._streamed_any_batch = True
+        self._section_files.extend(batch)
+        total_size = sum(f.size for f in self._section_files)
+        self._section_stats_badge.setText(
+            f"{len(self._section_files)} items · {format_bytes(total_size)}"
+        )
+        self._append_rows_matching_filter(batch)
+
     def _on_section_loaded(self, section: FileSection, files: list[RemoteFile]) -> None:
         self._refresh_section_btn.setEnabled(True)
         self._scan_status_label.setVisible(False)
+        self._stop_scan_btn.setVisible(False)
         if section != self._current_section:
             return
         self._section_files = files
         total_size = sum(f.size for f in files)
         self._section_stats_badge.setText(f"{len(files)} items · {format_bytes(total_size)}")
-        self._apply_filters()
+        if not self._streamed_any_batch:
+            self._apply_filters()
 
     def _on_section_error(self, message: str) -> None:
         self._refresh_section_btn.setEnabled(True)
+        self._stop_scan_btn.setVisible(False)
         self._scan_status_label.setText(f"Error: {message}")
         self._append_log(f"Scan error in {self._current_section.label}: {message}")
 
     # ------------------------------------------------------------ Table & Selection
 
-    def _apply_filters(self) -> None:
+    def _matches_active_filter(self, rf: RemoteFile) -> bool:
         query = self._search_input.text().strip().lower()
         kind = self._kind_filter.currentText() if self._kind_filter.isVisible() else "All Types"
+        if kind != "All Types" and rf.media_kind != kind:
+            return False
+        if query:
+            haystack = f"{rf.name} {rf.source_label} {rf.remote_path}".lower()
+            if query not in haystack:
+                return False
+        return True
 
-        filtered: list[RemoteFile] = []
-        for rf in self._section_files:
-            if kind != "All Types" and rf.media_kind != kind:
-                continue
-            if query:
-                haystack = f"{rf.name} {rf.source_label} {rf.remote_path}".lower()
-                if query not in haystack:
-                    continue
-            filtered.append(rf)
-
+    def _apply_filters(self) -> None:
+        filtered = [rf for rf in self._section_files if self._matches_active_filter(rf)]
         self._visible_files = filtered
         self._populate_table(filtered)
 
+    def _append_rows_matching_filter(self, batch: list[RemoteFile]) -> None:
+        matched = [rf for rf in batch if self._matches_active_filter(rf)]
+        if not matched:
+            return
+        was_empty = self._table.rowCount() == 0
+        self._visible_files.extend(matched)
+        self._updating_table = True
+        self._table.setUpdatesEnabled(False)
+        self._table.setSortingEnabled(False)
+        start_row = self._table.rowCount()
+        self._table.setRowCount(start_row + len(matched))
+        for offset, rf in enumerate(matched):
+            self._fill_table_row(start_row + offset, rf)
+        self._table.setSortingEnabled(True)
+        self._table.setUpdatesEnabled(True)
+        self._updating_table = False
+        if was_empty and self._table.rowCount() > 0:
+            self._table.selectRow(0)
+            self._update_preview_for_row(0)
+
+    def _fill_table_row(self, row: int, rf: RemoteFile) -> None:
+        key = file_key(rf)
+        checked = key in self._selected_files
+
+        chk_item = QTableWidgetItem()
+        chk_item.setFlags(
+            Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+        )
+        chk_item.setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
+        chk_item.setData(Qt.ItemDataRole.UserRole, rf)
+        self._table.setItem(row, 0, chk_item)
+
+        self._table.setItem(row, 1, SortableTableItem(rf.name, rf.name.lower()))
+        self._table.setItem(row, 2, SortableTableItem(rf.media_kind, rf.media_kind))
+        self._table.setItem(row, 3, SortableTableItem(rf.source_label, rf.source_label.lower()))
+
+        size_item = SortableTableItem(format_bytes(rf.size), rf.size)
+        size_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self._table.setItem(row, 4, size_item)
+
+        if rf.modified_at:
+            mod_str = rf.modified_at.strftime("%Y-%m-%d %H:%M")
+            mod_ts = rf.modified_at.timestamp()
+        else:
+            mod_str = "—"
+            mod_ts = 0.0
+        self._table.setItem(row, 5, SortableTableItem(mod_str, mod_ts))
+        self._table.setItem(row, 6, SortableTableItem(rf.remote_path, rf.remote_path.lower()))
+
     def _populate_table(self, files: list[RemoteFile]) -> None:
         self._updating_table = True
+        self._table.setUpdatesEnabled(False)
         self._table.setSortingEnabled(False)
         self._table.setRowCount(len(files))
 
         for row, rf in enumerate(files):
-            key = file_key(rf)
-            checked = key in self._selected_files
-
-            chk_item = QTableWidgetItem()
-            chk_item.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
-            chk_item.setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
-            chk_item.setData(Qt.ItemDataRole.UserRole, rf)
-            self._table.setItem(row, 0, chk_item)
-
-            name_item = SortableTableItem(rf.name, rf.name.lower())
-            self._table.setItem(row, 1, name_item)
-
-            kind_item = SortableTableItem(rf.media_kind, rf.media_kind)
-            self._table.setItem(row, 2, kind_item)
-
-            src_item = SortableTableItem(rf.source_label, rf.source_label.lower())
-            self._table.setItem(row, 3, src_item)
-
-            size_item = SortableTableItem(format_bytes(rf.size), rf.size)
-            size_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-            self._table.setItem(row, 4, size_item)
-
-            if rf.modified_at:
-                mod_str = rf.modified_at.strftime("%Y-%m-%d %H:%M")
-                mod_ts = rf.modified_at.timestamp()
-            else:
-                mod_str = "—"
-                mod_ts = 0.0
-            mod_item = SortableTableItem(mod_str, mod_ts)
-            self._table.setItem(row, 5, mod_item)
-
-            path_item = SortableTableItem(rf.remote_path, rf.remote_path.lower())
-            self._table.setItem(row, 6, path_item)
+            self._fill_table_row(row, rf)
 
         self._table.setSortingEnabled(True)
+        self._table.setUpdatesEnabled(True)
         self._updating_table = False
         self._update_selection_summary()
         if files:
@@ -1206,6 +1294,8 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------ Cleanup
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
+        if self._section_worker and self._section_worker.isRunning():
+            self._section_worker.request_cancel()
         if self._transfer_worker and self._transfer_worker.isRunning():
             self._transfer_worker.request_cancel()
             self._transfer_worker.wait(3000)

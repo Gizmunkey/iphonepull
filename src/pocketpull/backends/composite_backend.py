@@ -113,18 +113,25 @@ class AutoDeviceBackend(DeviceBackend):
     def list_file_sharing_apps(self) -> list[AppContainer]:
         return self._require_active().list_file_sharing_apps()
 
+    def list_section_folders(self, section: FileSection) -> list[tuple[str, str]]:
+        return self._require_active().list_section_folders(section)
+
     def list_section_files(
         self,
         section: FileSection,
         app_bundle_id: Optional[str] = None,
         root_path: Optional[str] = None,
         progress_cb: Optional[Callable[[str], None]] = None,
+        batch_cb: Optional[Callable[[list[RemoteFile]], None]] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
     ) -> list[RemoteFile]:
         return self._require_active().list_section_files(
             section=section,
             app_bundle_id=app_bundle_id,
             root_path=root_path,
             progress_cb=progress_cb,
+            batch_cb=batch_cb,
+            cancel_check=cancel_check,
         )
 
     def pull_file(
