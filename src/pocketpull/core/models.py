@@ -3,10 +3,98 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from enum import Enum
 from pathlib import Path
+import re
 from typing import Optional
+
+_YYYYMM_RE = re.compile(r"(?:^|/)((?:19|20)\d{2})(0[1-9]|1[0-2])(?:[^0-9]|$)")
+
+
+class DateFilterPreset(str, Enum):
+    """Date range presets for filtering photos, videos, and files."""
+
+    ALL = "all"
+    LAST_30_DAYS = "last_30_days"
+    LAST_3_MONTHS = "last_3_months"
+    LAST_6_MONTHS = "last_6_months"
+    LAST_YEAR = "last_year"
+    CUSTOM_YEAR = "custom_year"
+
+    @property
+    def label(self) -> str:
+        return {
+            DateFilterPreset.ALL: "All Dates",
+            DateFilterPreset.LAST_30_DAYS: "Last 30 Days",
+            DateFilterPreset.LAST_3_MONTHS: "Last 3 Months",
+            DateFilterPreset.LAST_6_MONTHS: "Last 6 Months",
+            DateFilterPreset.LAST_YEAR: "Last Year",
+            DateFilterPreset.CUSTOM_YEAR: "Custom Year...",
+        }[self]
+
+
+@dataclass(frozen=True, slots=True)
+class DateFilterSpec:
+    """Resolved date filter used both for UI filtering and WPD folder pruning."""
+
+    preset: DateFilterPreset = DateFilterPreset.ALL
+    custom_year: Optional[int] = None
+
+    def bounds(self, now: Optional[datetime] = None) -> tuple[Optional[datetime], Optional[datetime]]:
+        ref = now or datetime.now()
+        if self.preset == DateFilterPreset.ALL:
+            return None, None
+        if self.preset == DateFilterPreset.LAST_30_DAYS:
+            return ref - timedelta(days=30), ref
+        if self.preset == DateFilterPreset.LAST_3_MONTHS:
+            return ref - timedelta(days=92), ref
+        if self.preset == DateFilterPreset.LAST_6_MONTHS:
+            return ref - timedelta(days=183), ref
+        if self.preset == DateFilterPreset.LAST_YEAR:
+            return ref - timedelta(days=366), ref
+        if self.preset == DateFilterPreset.CUSTOM_YEAR and self.custom_year is not None:
+            start = datetime(self.custom_year, 1, 1, 0, 0, 0)
+            end = datetime(self.custom_year, 12, 31, 23, 59, 59)
+            return start, end
+        return None, None
+
+    def matches_datetime(self, dt: Optional[datetime], now: Optional[datetime] = None) -> bool:
+        if self.preset == DateFilterPreset.ALL:
+            return True
+        if dt is None:
+            return False
+        start, end = self.bounds(now)
+        if start is not None and dt < start:
+            return False
+        if end is not None and dt > end:
+            return False
+        return True
+
+    def matches_folder_name(self, folder_name: str, now: Optional[datetime] = None) -> bool:
+        """Return False only if `folder_name` encodes a YYYYMM month clearly outside the date range."""
+        if self.preset == DateFilterPreset.ALL:
+            return True
+        m = _YYYYMM_RE.search(folder_name.replace("\\", "/"))
+        if not m:
+            # Non-date folder (e.g., Internal Storage, DCIM, 100APPLE) — must still inspect
+            return True
+        year = int(m.group(1))
+        month = int(m.group(2))
+        month_start = datetime(year, month, 1)
+        if month == 12:
+            month_end = datetime(year + 1, 1, 1) - timedelta(seconds=1)
+        else:
+            month_end = datetime(year, month + 1, 1) - timedelta(seconds=1)
+
+        start, end = self.bounds(now)
+        # 2-day buffer around month edges avoids timezone drift missing boundary photos
+        buf = timedelta(days=2)
+        if start is not None and (month_end + buf) < start:
+            return False
+        if end is not None and (month_start - buf) > end:
+            return False
+        return True
 
 
 class FileSection(str, Enum):

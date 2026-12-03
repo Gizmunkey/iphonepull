@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional, TypeVar
 
 from pocketpull.backends.base import BackendError, DeviceBackend, ProgressCallback
-from pocketpull.core.models import AppContainer, DeviceInfo, FileSection, RemoteFile
+from pocketpull.core.models import AppContainer, DateFilterSpec, DeviceInfo, FileSection, RemoteFile
 
 T = TypeVar("T")
 
@@ -144,6 +144,8 @@ class WindowsWpdBackend(DeviceBackend):
         self._device: Any = None
         self._content: Any = None
         self._connected_info: Optional[DeviceInfo] = None
+        # In-memory cache keyed by WPD folder object_id -> (files, subfolders)
+        self._folder_cache: dict[str, tuple[list[RemoteFile], list[tuple[str, str]]]] = {}
 
     def supported_sections(self) -> tuple[FileSection, ...]:
         return (FileSection.PHOTOS_VIDEOS, FileSection.ALL_USB_FILES)
@@ -327,6 +329,7 @@ class WindowsWpdBackend(DeviceBackend):
         self._device = None
         self._content = None
         self._connected_info = None
+        self._folder_cache.clear()
 
     def current_device(self) -> Optional[DeviceInfo]:
         return self._connected_info
@@ -356,14 +359,8 @@ class WindowsWpdBackend(DeviceBackend):
                 break
         return result
 
-    def _make_meta_key_collection(self) -> tuple[Any, dict[str, Any]]:
-        import comtypes.client
-
-        api, types = self._ensure_modules()
-        key_coll = comtypes.client.CreateObject(
-            types.PortableDeviceKeyCollection, interface=api.IPortableDeviceKeyCollection
-        )
-        keys = {
+    def _make_meta_keys(self) -> dict[str, Any]:
+        return {
             "name": self._make_api_key(_GUID_OBJECT_PROPERTIES, _PID_OBJECT_NAME),
             "orig": self._make_api_key(_GUID_OBJECT_PROPERTIES, _PID_OBJECT_ORIGINAL_FILE_NAME),
             "size": self._make_api_key(_GUID_OBJECT_PROPERTIES, _PID_OBJECT_SIZE),
@@ -372,12 +369,10 @@ class WindowsWpdBackend(DeviceBackend):
             "cre": self._make_api_key(_GUID_OBJECT_PROPERTIES, _PID_OBJECT_DATE_CREATED),
             "auth": self._make_api_key(_GUID_OBJECT_PROPERTIES, _PID_OBJECT_DATE_AUTHORED),
         }
-        for k in keys.values():
-            key_coll.Add(k)
-        return key_coll, keys
 
-    def _read_object_meta_sta(self, props: Any, obj_id: str, key_coll: Any, keys: dict[str, Any]) -> dict[str, Any]:
-        vals = props.GetValues(obj_id, key_coll)
+    def _read_object_meta_sta(self, props: Any, obj_id: str, keys: dict[str, Any]) -> dict[str, Any]:
+        # Passing None for pKeys is ~2x faster in Windows WPD than building/filtering a KeyCollection
+        vals = props.GetValues(obj_id, None)
 
         name = ""
         for k in (keys["orig"], keys["name"]):
@@ -431,24 +426,23 @@ class WindowsWpdBackend(DeviceBackend):
     def _list_folders_sta(self) -> list[tuple[str, str]]:
         assert self._content is not None
         props = self._content.Properties()
-        key_coll, keys = self._make_meta_key_collection()
+        keys = self._make_meta_keys()
         folders: list[tuple[str, str]] = []
 
         # Walk top-level storage containers -> DCIM/monthly subfolders
         for storage_id in self._enum_children_sta(self._content, "DEVICE"):
             for child_id in self._enum_children_sta(self._content, storage_id):
                 try:
-                    meta = self._read_object_meta_sta(props, child_id, key_coll, keys)
+                    meta = self._read_object_meta_sta(props, child_id, keys)
                 except Exception:
                     continue
                 if not meta["is_container"]:
                     continue
                 name = meta["name"]
                 if name.upper() == "DCIM":
-                    # Expand DCIM/100APPLE, DCIM/101APPLE, etc.
                     for sub_id in self._enum_children_sta(self._content, child_id):
                         try:
-                            sub_meta = self._read_object_meta_sta(props, sub_id, key_coll, keys)
+                            sub_meta = self._read_object_meta_sta(props, sub_id, keys)
                             if sub_meta["is_container"]:
                                 folders.append((f"DCIM/{sub_meta['name']}", sub_id))
                         except Exception:
@@ -456,7 +450,6 @@ class WindowsWpdBackend(DeviceBackend):
                 else:
                     folders.append((name, child_id))
 
-        # Sort newest monthly folders first (e.g., 202611_a before 201705_a)
         folders.sort(key=lambda pair: pair[0].lower(), reverse=True)
         return folders
 
@@ -468,6 +461,7 @@ class WindowsWpdBackend(DeviceBackend):
         progress_cb: Optional[Callable[[str], None]] = None,
         batch_cb: Optional[Callable[[list[RemoteFile]], None]] = None,
         cancel_check: Optional[Callable[[], bool]] = None,
+        date_filter: Optional[DateFilterSpec] = None,
     ) -> list[RemoteFile]:
         if section not in self.supported_sections():
             raise BackendError(
@@ -480,7 +474,9 @@ class WindowsWpdBackend(DeviceBackend):
             raise BackendError("No Windows WPD device is connected.")
         try:
             return self._runner.run(
-                lambda: self._walk_wpd_sta(section, root_path, progress_cb, batch_cb, cancel_check)
+                lambda: self._walk_wpd_sta(
+                    section, root_path, progress_cb, batch_cb, cancel_check, date_filter
+                )
             )
         except BackendError:
             raise
@@ -494,40 +490,63 @@ class WindowsWpdBackend(DeviceBackend):
         progress_cb: Optional[Callable[[str], None]],
         batch_cb: Optional[Callable[[list[RemoteFile]], None]],
         cancel_check: Optional[Callable[[], bool]],
+        date_filter: Optional[DateFilterSpec],
     ) -> list[RemoteFile]:
         assert self._content is not None
         props = self._content.Properties()
-        key_coll, keys = self._make_meta_key_collection()
+        keys = self._make_meta_keys()
         files: list[RemoteFile] = []
 
-        # Allow scoping directly to a single folder object_id for instant loading
         if root_path and root_path != "/" and not root_path.startswith("/"):
             try:
-                root_meta = self._read_object_meta_sta(props, root_path, key_coll, keys)
+                root_meta = self._read_object_meta_sta(props, root_path, keys)
                 start_prefix = root_meta["name"]
             except Exception:
                 start_prefix = root_path
             stack: list[tuple[str, str]] = [(root_path, start_prefix)]
         else:
-            # Start from DEVICE; sort first-level folders newest-first so recent photos appear immediately
             stack = [("DEVICE", "")]
 
         while stack:
             if cancel_check and cancel_check():
                 break
             parent_id, prefix = stack.pop()
+
+            # Prune YYYYMM_* folders outside the requested date range before scanning their contents!
+            if prefix and date_filter is not None and not date_filter.matches_folder_name(prefix):
+                continue
+
+            cached = self._folder_cache.get(parent_id)
+            if cached is not None:
+                folder_files, subfolders = cached
+                if folder_files:
+                    files.extend(folder_files)
+                    if batch_cb:
+                        batch_cb(list(folder_files))
+                if subfolders:
+                    matching_subs = [
+                        (cid, rel)
+                        for cid, rel in subfolders
+                        if date_filter is None or date_filter.matches_folder_name(rel)
+                    ]
+                    matching_subs.sort(key=lambda pair: pair[1].lower())
+                    stack.extend(matching_subs)
+                continue
+
             if progress_cb and prefix:
                 progress_cb(f"Scanning /{prefix} ({len(files)} files loaded)...")
 
             children = self._enum_children_sta(self._content, parent_id)
             folder_batch: list[RemoteFile] = []
-            subfolders: list[tuple[str, str]] = []
+            subfolders = []
+            completed_folder = True
 
             for child_id in children:
                 if cancel_check and cancel_check():
+                    completed_folder = False
                     break
                 try:
-                    meta = self._read_object_meta_sta(props, child_id, key_coll, keys)
+                    meta = self._read_object_meta_sta(props, child_id, keys)
                 except Exception:
                     continue
                 name = meta["name"]
@@ -550,13 +569,21 @@ class WindowsWpdBackend(DeviceBackend):
                     files.append(rf)
                     folder_batch.append(rf)
 
+            # Only cache folders that completed scanning without early cancel
+            if completed_folder:
+                self._folder_cache[parent_id] = (folder_batch, subfolders)
+
             if folder_batch and batch_cb:
                 batch_cb(folder_batch)
 
-            # Push subfolders sorted ascending so LIFO pop visits newest folders FIRST
             if subfolders:
-                subfolders.sort(key=lambda pair: pair[1].lower())
-                stack.extend(subfolders)
+                matching_subs = [
+                    (cid, rel)
+                    for cid, rel in subfolders
+                    if date_filter is None or date_filter.matches_folder_name(rel)
+                ]
+                matching_subs.sort(key=lambda pair: pair[1].lower())
+                stack.extend(matching_subs)
 
         return files
 
@@ -652,6 +679,11 @@ class WindowsWpdBackend(DeviceBackend):
         self._content._IPortableDeviceContent__com_Delete(
             _PORTABLE_DEVICE_DELETE_NO_RECURSION, coll, None
         )
+        # Keep in-memory folder cache consistent after deletion
+        for fid, (flist, subs) in list(self._folder_cache.items()):
+            filtered = [f for f in flist if f.object_id != object_id]
+            if len(filtered) != len(flist):
+                self._folder_cache[fid] = (filtered, subs)
 
     def get_thumbnail(self, remote_file: RemoteFile, max_size: int = 360) -> Optional[bytes]:
         if self._runner is None or self._content is None or not remote_file.object_id:

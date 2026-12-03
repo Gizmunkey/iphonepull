@@ -15,7 +15,8 @@ from pocketpull.backends.windows_wpd_backend import (
     _ole_date_to_datetime,
     is_wpd_available,
 )
-from pocketpull.core.models import FileSection
+from datetime import datetime
+from pocketpull.core.models import DateFilterPreset, DateFilterSpec, FileSection
 from pocketpull.core.thumbnails import generate_demo_image_bytes, render_thumbnail_bytes
 
 
@@ -70,3 +71,34 @@ def test_auto_backend_lists_without_crashing_when_usbmux_missing() -> None:
             assert isinstance(devices, list)
     finally:
         backend.close()
+
+
+def test_date_filter_presets_and_folder_pruning() -> None:
+    now = datetime(2026, 12, 2, 12, 0, 0)
+
+    f30 = DateFilterSpec(DateFilterPreset.LAST_30_DAYS)
+    assert f30.matches_datetime(datetime(2026, 11, 20), now=now) is True
+    assert f30.matches_datetime(datetime(2026, 9, 1), now=now) is False
+    assert f30.matches_folder_name("Internal Storage/202612_a", now=now) is True
+    assert f30.matches_folder_name("Internal Storage/202611_a", now=now) is True
+    assert f30.matches_folder_name("Internal Storage/202505_a", now=now) is False
+    # Non-date folders must never be pruned
+    assert f30.matches_folder_name("Internal Storage/DCIM/100APPLE", now=now) is True
+
+    f3m = DateFilterSpec(DateFilterPreset.LAST_3_MONTHS)
+    assert f3m.matches_folder_name("Internal Storage/202610_a", now=now) is True
+    assert f3m.matches_folder_name("Internal Storage/202604_a", now=now) is False
+
+    f6m = DateFilterSpec(DateFilterPreset.LAST_6_MONTHS)
+    assert f6m.matches_folder_name("Internal Storage/202607_a", now=now) is True
+    assert f6m.matches_folder_name("Internal Storage/202512_a", now=now) is False
+
+    f1y = DateFilterSpec(DateFilterPreset.LAST_YEAR)
+    assert f1y.matches_folder_name("Internal Storage/202601_a", now=now) is True
+    assert f1y.matches_folder_name("Internal Storage/202410_a", now=now) is False
+
+    f_yr = DateFilterSpec(DateFilterPreset.CUSTOM_YEAR, custom_year=2022)
+    assert f_yr.matches_datetime(datetime(2022, 6, 15), now=now) is True
+    assert f_yr.matches_datetime(datetime(2023, 1, 1), now=now) is False
+    assert f_yr.matches_folder_name("Internal Storage/202208_a", now=now) is True
+    assert f_yr.matches_folder_name("Internal Storage/202308_a", now=now) is False

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from pathlib import Path
+import re
 from typing import Optional
 
 from PySide6.QtCore import Qt, QUrl
@@ -38,6 +40,8 @@ from pocketpull.backends.demo_backend import DemoDeviceBackend
 from pocketpull.core.models import (
     AppContainer,
     CollisionPolicy,
+    DateFilterPreset,
+    DateFilterSpec,
     DeviceInfo,
     FileSection,
     OrganizationMode,
@@ -397,6 +401,21 @@ class MainWindow(QMainWindow):
         self._kind_filter.currentIndexChanged.connect(self._apply_filters)
         filter_row.addWidget(self._kind_filter)
 
+        # Date range filter (prunes WPD YYYYMM folders for instant scanning!)
+        self._date_filter_combo = QComboBox()
+        for preset in DateFilterPreset:
+            self._date_filter_combo.addItem(preset.label, preset)
+        self._date_filter_combo.currentIndexChanged.connect(self._on_date_filter_changed)
+        filter_row.addWidget(self._date_filter_combo)
+
+        self._custom_year_combo = QComboBox()
+        self._custom_year_combo.setEditable(True)
+        self._custom_year_combo.setMinimumWidth(86)
+        self._populate_year_choices([])
+        self._custom_year_combo.currentTextChanged.connect(self._on_custom_year_changed)
+        self._custom_year_combo.setVisible(False)
+        filter_row.addWidget(self._custom_year_combo)
+
         # Photo folder selector (shown when device exposes folders in Photos & Videos)
         self._folder_filter = QComboBox()
         self._folder_filter.setMinimumWidth(165)
@@ -751,6 +770,24 @@ class MainWindow(QMainWindow):
             self._current_section == FileSection.PHOTOS_VIDEOS and len(photo_folders) > 0
         )
 
+        # Populate Custom Year dropdown from detected device folders (newest first)
+        self._populate_year_choices([label for label, _ in photo_folders])
+
+        # For large Windows WPD photo libraries (>12 folders), default to Last 30 Days
+        # so the user sees recent photos in < 1s instead of scanning 100+ folders upfront.
+        self._date_filter_combo.blockSignals(True)
+        if info.backend_kind == "windows_wpd" and len(photo_folders) > 12:
+            idx_30 = self._date_filter_combo.findData(DateFilterPreset.LAST_30_DAYS)
+            if idx_30 >= 0:
+                self._date_filter_combo.setCurrentIndex(idx_30)
+            self._custom_year_combo.setVisible(False)
+        else:
+            idx_all = self._date_filter_combo.findData(DateFilterPreset.ALL)
+            if idx_all >= 0:
+                self._date_filter_combo.setCurrentIndex(idx_all)
+            self._custom_year_combo.setVisible(False)
+        self._date_filter_combo.blockSignals(False)
+
         self._workspace_stack.setCurrentIndex(1)
         self._append_log(
             f"Connected to {info.display_title} ({len(photo_folders)} photo folders, {len(apps)} file-sharing apps)."
@@ -793,6 +830,61 @@ class MainWindow(QMainWindow):
         if self._current_section == FileSection.APP_DOCUMENTS and self._active_backend.current_device():
             self._load_current_section()
 
+    def _populate_year_choices(self, folder_labels: list[str]) -> None:
+        years: set[int] = set()
+        for label in folder_labels:
+            m = re.search(r"((?:19|20)\d{2})", label)
+            if m:
+                yr = int(m.group(1))
+                if 2007 <= yr <= datetime.now().year + 1:
+                    years.add(yr)
+        if not years:
+            now_yr = datetime.now().year
+            years = set(range(now_yr - 10, now_yr + 1))
+
+        self._custom_year_combo.blockSignals(True)
+        current_text = self._custom_year_combo.currentText()
+        self._custom_year_combo.clear()
+        for yr in sorted(years, reverse=True):
+            self._custom_year_combo.addItem(str(yr), yr)
+        if current_text and self._custom_year_combo.findText(current_text) >= 0:
+            self._custom_year_combo.setCurrentText(current_text)
+        self._custom_year_combo.blockSignals(False)
+
+    def _active_date_filter(self) -> DateFilterSpec:
+        preset = self._date_filter_combo.currentData()
+        if not isinstance(preset, DateFilterPreset):
+            preset = DateFilterPreset.ALL
+        custom_year: Optional[int] = None
+        if preset == DateFilterPreset.CUSTOM_YEAR:
+            txt = self._custom_year_combo.currentText().strip()
+            if txt.isdigit() and len(txt) == 4:
+                custom_year = int(txt)
+        return DateFilterSpec(preset=preset, custom_year=custom_year)
+
+    def _on_date_filter_changed(self) -> None:
+        preset = self._date_filter_combo.currentData()
+        is_custom = preset == DateFilterPreset.CUSTOM_YEAR
+        self._custom_year_combo.setVisible(is_custom)
+
+        dev = self._active_backend.current_device()
+        if dev is not None and dev.backend_kind == "windows_wpd":
+            # Re-scan only the folders matching the newly chosen date range (cached folders load instantly!)
+            self._load_current_section()
+        else:
+            self._apply_filters()
+
+    def _on_custom_year_changed(self, text: str) -> None:
+        if self._date_filter_combo.currentData() != DateFilterPreset.CUSTOM_YEAR:
+            return
+        if not (text.strip().isdigit() and len(text.strip()) == 4):
+            return
+        dev = self._active_backend.current_device()
+        if dev is not None and dev.backend_kind == "windows_wpd":
+            self._load_current_section()
+        else:
+            self._apply_filters()
+
     def _on_folder_filter_changed(self) -> None:
         if self._current_section == FileSection.PHOTOS_VIDEOS and self._active_backend.current_device():
             self._load_current_section()
@@ -832,6 +924,7 @@ class MainWindow(QMainWindow):
             self._current_section,
             app_bundle_id=app_id,
             root_path=root_path,
+            date_filter=self._active_date_filter(),
             parent=self,
         )
         self._section_worker.status_updated.connect(self._scan_status_label.setText)
@@ -840,16 +933,19 @@ class MainWindow(QMainWindow):
         self._section_worker.failed.connect(self._on_section_error)
         self._section_worker.start()
 
+    def _update_section_stats_badge(self) -> None:
+        vis_size = sum(f.size for f in self._visible_files)
+        self._section_stats_badge.setText(
+            f"{len(self._visible_files)} items · {format_bytes(vis_size)}"
+        )
+
     def _on_section_batch(self, section: FileSection, batch: list[RemoteFile]) -> None:
         if section != self._current_section or not batch:
             return
         self._streamed_any_batch = True
         self._section_files.extend(batch)
-        total_size = sum(f.size for f in self._section_files)
-        self._section_stats_badge.setText(
-            f"{len(self._section_files)} items · {format_bytes(total_size)}"
-        )
         self._append_rows_matching_filter(batch)
+        self._update_section_stats_badge()
 
     def _on_section_loaded(self, section: FileSection, files: list[RemoteFile]) -> None:
         self._refresh_section_btn.setEnabled(True)
@@ -858,10 +954,10 @@ class MainWindow(QMainWindow):
         if section != self._current_section:
             return
         self._section_files = files
-        total_size = sum(f.size for f in files)
-        self._section_stats_badge.setText(f"{len(files)} items · {format_bytes(total_size)}")
         if not self._streamed_any_batch:
             self._apply_filters()
+        else:
+            self._update_section_stats_badge()
 
     def _on_section_error(self, message: str) -> None:
         self._refresh_section_btn.setEnabled(True)
@@ -876,6 +972,9 @@ class MainWindow(QMainWindow):
         kind = self._kind_filter.currentText() if self._kind_filter.isVisible() else "All Types"
         if kind != "All Types" and rf.media_kind != kind:
             return False
+        date_spec = self._active_date_filter()
+        if not date_spec.matches_datetime(rf.modified_at):
+            return False
         if query:
             haystack = f"{rf.name} {rf.source_label} {rf.remote_path}".lower()
             if query not in haystack:
@@ -886,6 +985,7 @@ class MainWindow(QMainWindow):
         filtered = [rf for rf in self._section_files if self._matches_active_filter(rf)]
         self._visible_files = filtered
         self._populate_table(filtered)
+        self._update_section_stats_badge()
 
     def _append_rows_matching_filter(self, batch: list[RemoteFile]) -> None:
         matched = [rf for rf in batch if self._matches_active_filter(rf)]

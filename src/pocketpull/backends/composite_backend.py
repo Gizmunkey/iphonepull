@@ -8,7 +8,7 @@ from typing import Callable, Optional
 from pocketpull.backends.base import BackendError, DeviceBackend, ProgressCallback
 from pocketpull.backends.ios_backend import IOSDeviceBackend
 from pocketpull.backends.windows_wpd_backend import WindowsWpdBackend, is_wpd_available
-from pocketpull.core.models import AppContainer, DeviceInfo, FileSection, RemoteFile
+from pocketpull.core.models import AppContainer, DateFilterSpec, DeviceInfo, FileSection, RemoteFile
 
 _WPD_PREFIX = "wpd::"
 
@@ -124,6 +124,7 @@ class AutoDeviceBackend(DeviceBackend):
         progress_cb: Optional[Callable[[str], None]] = None,
         batch_cb: Optional[Callable[[list[RemoteFile]], None]] = None,
         cancel_check: Optional[Callable[[], bool]] = None,
+        date_filter: Optional[DateFilterSpec] = None,
     ) -> list[RemoteFile]:
         return self._require_active().list_section_files(
             section=section,
@@ -132,6 +133,7 @@ class AutoDeviceBackend(DeviceBackend):
             progress_cb=progress_cb,
             batch_cb=batch_cb,
             cancel_check=cancel_check,
+            date_filter=date_filter,
         )
 
     def pull_file(

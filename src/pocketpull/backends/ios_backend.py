@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Callable, Coroutine, Optional, TypeVar
 
 from pocketpull.backends.base import BackendError, DeviceBackend, ProgressCallback
-from pocketpull.core.models import AppContainer, DeviceInfo, FileSection, RemoteFile
+from pocketpull.core.models import AppContainer, DateFilterSpec, DeviceInfo, FileSection, RemoteFile
 
 T = TypeVar("T")
 
@@ -242,11 +242,14 @@ class IOSDeviceBackend(DeviceBackend):
         progress_cb: Optional[Callable[[str], None]] = None,
         batch_cb: Optional[Callable[[list[RemoteFile]], None]] = None,
         cancel_check: Optional[Callable[[], bool]] = None,
+        date_filter: Optional[DateFilterSpec] = None,
     ) -> list[RemoteFile]:
         self._ensure_connected()
         try:
             return self._runner.run(
-                self._list_section_files_async(section, app_bundle_id, root_path, progress_cb)
+                self._list_section_files_async(
+                    section, app_bundle_id, root_path, progress_cb, batch_cb, cancel_check
+                )
             )
         except BackendError:
             raise
@@ -261,47 +264,65 @@ class IOSDeviceBackend(DeviceBackend):
         source_label: str,
         app_bundle_id: Optional[str] = None,
         progress_cb: Optional[Callable[[str], None]] = None,
+        batch_cb: Optional[Callable[[list[RemoteFile]], None]] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
     ) -> list[RemoteFile]:
         if not await afc_client.exists(start_dir):
             return []
 
+        sem = asyncio.Semaphore(24)
         results: list[RemoteFile] = []
-        async for dirpath, _dirnames, filenames in afc_client.walk(start_dir):
-            if progress_cb:
-                progress_cb(f"Scanning {source_label}: {dirpath}")
-            for fname in filenames:
-                if fname in {".DS_Store", ".com.apple.mobile_container_manager.metadata.plist"}:
-                    continue
-                full_path = posixpath.join(dirpath, fname)
+
+        async def _stat_one(dirpath: str, fname: str) -> Optional[RemoteFile]:
+            full_path = posixpath.join(dirpath, fname)
+            async with sem:
                 try:
                     st = await afc_client.stat(full_path)
                 except Exception:
-                    continue
-                if st.get("st_ifmt") != "S_IFREG":
-                    continue
-                size = int(st.get("st_size", 0))
-                mtime = st.get("st_mtime")
-                if not isinstance(mtime, datetime):
-                    mtime = None
+                    return None
+            if st.get("st_ifmt") != "S_IFREG":
+                return None
+            size = int(st.get("st_size", 0))
+            mtime = st.get("st_mtime")
+            if not isinstance(mtime, datetime):
+                mtime = None
 
-                if app_bundle_id:
-                    rel_inner = posixpath.relpath(full_path, "/Documents")
-                    rel_path = f"{source_label}/{rel_inner}"
-                else:
-                    rel_path = full_path.lstrip("/")
+            if app_bundle_id:
+                rel_inner = posixpath.relpath(full_path, "/Documents")
+                rel_path = f"{source_label}/{rel_inner}"
+            else:
+                rel_path = full_path.lstrip("/")
 
-                results.append(
-                    RemoteFile(
-                        remote_path=full_path,
-                        name=fname,
-                        size=size,
-                        modified_at=mtime,
-                        section=section,
-                        relative_path=rel_path,
-                        source_label=source_label,
-                        app_bundle_id=app_bundle_id,
-                    )
-                )
+            return RemoteFile(
+                remote_path=full_path,
+                name=fname,
+                size=size,
+                modified_at=mtime,
+                section=section,
+                relative_path=rel_path,
+                source_label=source_label,
+                app_bundle_id=app_bundle_id,
+            )
+
+        async for dirpath, _dirnames, filenames in afc_client.walk(start_dir):
+            if cancel_check and cancel_check():
+                break
+            if progress_cb:
+                progress_cb(f"Scanning {source_label}: {dirpath} ({len(results)} files)...")
+            valid_names = [
+                fn
+                for fn in filenames
+                if fn not in {".DS_Store", ".com.apple.mobile_container_manager.metadata.plist"}
+            ]
+            if not valid_names:
+                continue
+            batch_raw = await asyncio.gather(*(_stat_one(dirpath, fn) for fn in valid_names))
+            batch = [r for r in batch_raw if r is not None]
+            if batch:
+                results.extend(batch)
+                if batch_cb:
+                    batch_cb(batch)
+
         results.sort(key=lambda r: r.remote_path.lower())
         return results
 
@@ -311,24 +332,46 @@ class IOSDeviceBackend(DeviceBackend):
         app_bundle_id: Optional[str],
         root_path: Optional[str],
         progress_cb: Optional[Callable[[str], None]],
+        batch_cb: Optional[Callable[[list[RemoteFile]], None]],
+        cancel_check: Optional[Callable[[], bool]],
     ) -> list[RemoteFile]:
         if section == FileSection.PHOTOS_VIDEOS:
             return await self._walk_afc(
-                self._afc, "/DCIM", section, "Camera Roll", progress_cb=progress_cb
+                self._afc,
+                "/DCIM",
+                section,
+                "Camera Roll",
+                progress_cb=progress_cb,
+                batch_cb=batch_cb,
+                cancel_check=cancel_check,
             )
 
         if section == FileSection.VOICE_MEMOS:
             return await self._walk_afc(
-                self._afc, "/Recordings", section, "Voice Memos", progress_cb=progress_cb
+                self._afc,
+                "/Recordings",
+                section,
+                "Voice Memos",
+                progress_cb=progress_cb,
+                batch_cb=batch_cb,
+                cancel_check=cancel_check,
             )
 
         if section == FileSection.DOWNLOADS_MEDIA:
             files: list[RemoteFile] = []
             for folder in ("/Downloads", "/Books", "/Purchases", "/GeneralStorage"):
+                if cancel_check and cancel_check():
+                    break
                 label = folder.lstrip("/")
                 files.extend(
                     await self._walk_afc(
-                        self._afc, folder, section, label, progress_cb=progress_cb
+                        self._afc,
+                        folder,
+                        section,
+                        label,
+                        progress_cb=progress_cb,
+                        batch_cb=batch_cb,
+                        cancel_check=cancel_check,
                     )
                 )
             return files
@@ -342,6 +385,8 @@ class IOSDeviceBackend(DeviceBackend):
 
             files = []
             for app in apps:
+                if cancel_check and cancel_check():
+                    break
                 if progress_cb:
                     progress_cb(f"Opening app documents: {app.display_name}...")
                 try:
@@ -357,17 +402,23 @@ class IOSDeviceBackend(DeviceBackend):
                                 app.display_name,
                                 app_bundle_id=app.bundle_id,
                                 progress_cb=progress_cb,
+                                batch_cb=batch_cb,
+                                cancel_check=cancel_check,
                             )
                         )
                 except Exception:
-                    # Some apps advertise opening documents in place without exposing VendDocuments
                     continue
             return files
 
-        # ALL_USB_FILES
         target_root = root_path or "/"
         return await self._walk_afc(
-            self._afc, target_root, section, "USB AFC", progress_cb=progress_cb
+            self._afc,
+            target_root,
+            section,
+            "USB AFC",
+            progress_cb=progress_cb,
+            batch_cb=batch_cb,
+            cancel_check=cancel_check,
         )
 
     def pull_file(

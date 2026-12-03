@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from pocketpull.backends.base import BackendError, DeviceBackend, ProgressCallback
-from pocketpull.core.models import AppContainer, DeviceInfo, FileSection, RemoteFile
+from pocketpull.core.models import AppContainer, DateFilterSpec, DeviceInfo, FileSection, RemoteFile
 
 DEMO_UDID = "DEMO-IPHONE-16-PRO-0001"
 
@@ -184,6 +184,7 @@ class DemoDeviceBackend(DeviceBackend):
         progress_cb: Optional[Callable[[str], None]] = None,
         batch_cb: Optional[Callable[[list[RemoteFile]], None]] = None,
         cancel_check: Optional[Callable[[], bool]] = None,
+        date_filter: Optional[DateFilterSpec] = None,
     ) -> list[RemoteFile]:
         afc_root = self._root / "afc"
         apps_root = self._root / "apps"

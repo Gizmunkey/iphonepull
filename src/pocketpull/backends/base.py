@@ -6,7 +6,7 @@ from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Callable, Optional
 
-from pocketpull.core.models import AppContainer, DeviceInfo, FileSection, RemoteFile
+from pocketpull.core.models import AppContainer, DateFilterSpec, DeviceInfo, FileSection, RemoteFile
 
 ProgressCallback = Callable[[int, int], None]
 
@@ -47,6 +47,7 @@ class DeviceBackend(ABC):
         progress_cb: Optional[Callable[[str], None]] = None,
         batch_cb: Optional[Callable[[list[RemoteFile]], None]] = None,
         cancel_check: Optional[Callable[[], bool]] = None,
+        date_filter: Optional[DateFilterSpec] = None,
     ) -> list[RemoteFile]:
         """List files belonging to a specific UI section.
 

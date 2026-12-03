@@ -10,6 +10,7 @@ from PySide6.QtCore import QThread, Signal
 from pocketpull.backends.base import DeviceBackend
 from pocketpull.core.models import (
     AppContainer,
+    DateFilterSpec,
     DeviceInfo,
     FileSection,
     RemoteFile,
@@ -79,6 +80,7 @@ class SectionScanWorker(QThread):
         section: FileSection,
         app_bundle_id: Optional[str] = None,
         root_path: Optional[str] = None,
+        date_filter: Optional[DateFilterSpec] = None,
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -86,6 +88,7 @@ class SectionScanWorker(QThread):
         self._section = section
         self._app_bundle_id = app_bundle_id
         self._root_path = root_path
+        self._date_filter = date_filter
         self._cancel_event = threading.Event()
 
     def request_cancel(self) -> None:
@@ -100,6 +103,7 @@ class SectionScanWorker(QThread):
                 progress_cb=lambda msg: self.status_updated.emit(msg),
                 batch_cb=lambda batch: self.files_batch.emit(self._section, batch),
                 cancel_check=self._cancel_event.is_set,
+                date_filter=self._date_filter,
             )
             self.files_loaded.emit(self._section, files)
         except Exception as exc:
