@@ -11,7 +11,7 @@ import sys
 import tempfile
 from typing import Optional
 
-from PySide6.QtCore import Qt, QTimer, QUrl
+from PySide6.QtCore import Qt, QUrl
 from PySide6.QtGui import QDesktopServices, QGuiApplication, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -510,11 +510,6 @@ class MainWindow(QMainWindow):
         self._audio_output = None
         self._current_media_path: Optional[Path] = None
 
-        self._year_debounce_timer = QTimer(self)
-        self._year_debounce_timer.setSingleShot(True)
-        self._year_debounce_timer.setInterval(250)
-        self._year_debounce_timer.timeout.connect(self._apply_custom_year_change)
-
         self._build_ui()
 
         if start_demo:
@@ -767,10 +762,10 @@ class MainWindow(QMainWindow):
         filter_row.addWidget(self._date_filter_combo)
 
         self._custom_year_combo = QComboBox()
-        self._custom_year_combo.setEditable(True)
-        self._custom_year_combo.setMinimumWidth(86)
+        self._custom_year_combo.setEditable(False)
+        self._custom_year_combo.setMinimumWidth(92)
         self._populate_year_choices([])
-        self._custom_year_combo.currentTextChanged.connect(self._on_custom_year_changed)
+        self._custom_year_combo.currentIndexChanged.connect(self._on_custom_year_changed)
         self._custom_year_combo.setVisible(False)
         filter_row.addWidget(self._custom_year_combo)
 
@@ -1289,24 +1284,25 @@ class MainWindow(QMainWindow):
             self._load_current_section()
 
     def _populate_year_choices(self, folder_labels: list[str]) -> None:
-        years: set[int] = set()
+        now_yr = datetime.now().year
+        # Always provide a clean dropdown covering at least the last 10 years
+        years: set[int] = set(range(now_yr - 9, now_yr + 1))
         for label in folder_labels:
             m = re.search(r"((?:19|20)\d{2})", label)
             if m:
                 yr = int(m.group(1))
-                if 2007 <= yr <= datetime.now().year + 1:
+                if 2007 <= yr <= now_yr + 1:
                     years.add(yr)
-        if not years:
-            now_yr = datetime.now().year
-            years = set(range(now_yr - 10, now_yr + 1))
 
         self._custom_year_combo.blockSignals(True)
-        current_text = self._custom_year_combo.currentText()
+        prev_year = self._custom_year_combo.currentData()
         self._custom_year_combo.clear()
         for yr in sorted(years, reverse=True):
             self._custom_year_combo.addItem(str(yr), yr)
-        if current_text and self._custom_year_combo.findText(current_text) >= 0:
-            self._custom_year_combo.setCurrentText(current_text)
+        if prev_year is not None:
+            idx = self._custom_year_combo.findData(prev_year)
+            if idx >= 0:
+                self._custom_year_combo.setCurrentIndex(idx)
         self._custom_year_combo.blockSignals(False)
 
     def _active_date_filter(self) -> DateFilterSpec:
@@ -1315,15 +1311,26 @@ class MainWindow(QMainWindow):
             preset = DateFilterPreset.ALL
         custom_year: Optional[int] = None
         if preset == DateFilterPreset.CUSTOM_YEAR:
-            txt = self._custom_year_combo.currentText().strip()
-            if txt.isdigit() and len(txt) == 4:
-                custom_year = int(txt)
+            yr_data = self._custom_year_combo.currentData()
+            if isinstance(yr_data, int):
+                custom_year = yr_data
+            else:
+                txt = self._custom_year_combo.currentText().strip()
+                if txt.isdigit() and len(txt) == 4:
+                    custom_year = int(txt)
         return DateFilterSpec(preset=preset, custom_year=custom_year)
+
+    def _reset_folder_filter_to_all(self) -> None:
+        if self._folder_filter.count() > 0 and self._folder_filter.currentIndex() != 0:
+            self._folder_filter.blockSignals(True)
+            self._folder_filter.setCurrentIndex(0)
+            self._folder_filter.blockSignals(False)
 
     def _on_date_filter_changed(self) -> None:
         preset = self._date_filter_combo.currentData()
         is_custom = preset == DateFilterPreset.CUSTOM_YEAR
         self._custom_year_combo.setVisible(is_custom)
+        self._reset_folder_filter_to_all()
 
         dev = self._active_backend.current_device()
         if dev is not None and dev.backend_kind == "windows_wpd":
@@ -1332,16 +1339,10 @@ class MainWindow(QMainWindow):
         else:
             self._apply_filters()
 
-    def _on_custom_year_changed(self, text: str) -> None:
+    def _on_custom_year_changed(self, _index: int = -1) -> None:
         if self._date_filter_combo.currentData() != DateFilterPreset.CUSTOM_YEAR:
             return
-        if not (text.strip().isdigit() and len(text.strip()) == 4):
-            return
-        self._year_debounce_timer.start()
-
-    def _apply_custom_year_change(self) -> None:
-        if self._date_filter_combo.currentData() != DateFilterPreset.CUSTOM_YEAR:
-            return
+        self._reset_folder_filter_to_all()
         dev = self._active_backend.current_device()
         if dev is not None and dev.backend_kind == "windows_wpd":
             self._load_current_section()

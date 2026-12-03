@@ -113,11 +113,15 @@ def test_gui_large_custom_year_streaming_does_not_hang() -> None:
     try:
         assert _pump_events(app, lambda: win._table.rowCount() > 0)
 
-        # Switch to Custom Year and stream 5,000 rows in 10 batches — must finish fast with no UI freeze!
+        # Switch to Custom Year and select 2024 from the non-editable 10-year dropdown
         idx_custom = win._date_filter_combo.findData(DateFilterPreset.CUSTOM_YEAR)
         assert idx_custom >= 0
         win._date_filter_combo.setCurrentIndex(idx_custom)
-        win._custom_year_combo.setCurrentText("2024")
+        assert not win._custom_year_combo.isEditable()
+        assert win._custom_year_combo.count() >= 10
+        idx_2024 = win._custom_year_combo.findData(2024)
+        assert idx_2024 >= 0
+        win._custom_year_combo.setCurrentIndex(idx_2024)
         app.processEvents()
 
         win._section_files = []
